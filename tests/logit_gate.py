@@ -10,9 +10,9 @@ logit vector stays within tight tolerances; token streams must also match.
 Usage:
   python3 tests/logit_gate.py record --runner build-hip/glimmer_runner \
       --model ~/models/Muse-Glimmer-1.5-30B-INT4 \
-      --baseline tests/baselines/logit_gate_v1.npz
+      --baseline tests/baselines/logit_gate_v2.npz
   python3 tests/logit_gate.py check  --runner ... --model ... \
-      --baseline tests/baselines/logit_gate_v1.npz
+      --baseline tests/baselines/logit_gate_v2.npz
   python3 tests/logit_gate.py selftest
 
 Options: --max-tokens N (default 8), --capacity N (default 2048),

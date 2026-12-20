@@ -150,9 +150,9 @@ if(GLIMMER_HIP)
             ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/runtime/graph.cuh
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} VERBATIM)
   add_custom_command(OUTPUT test_block_b_linear_hip
-    COMMAND ${HIPCC} ${GL_HIP_LINK_FLAGS} test_block_b_linear_hip.o linear.o
+    COMMAND ${HIPCC} ${GL_HIP_LINK_FLAGS} test_block_b_linear_hip.o linear.o pp_linear.o
       $<TARGET_FILE:glimmer_weights> -lgomp -lcrypto -o test_block_b_linear_hip
-    DEPENDS test_block_b_linear_hip.o linear.o glimmer_weights
+    DEPENDS test_block_b_linear_hip.o linear.o pp_linear.o glimmer_weights
     WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} VERBATIM)
   add_custom_command(OUTPUT test_block_c_target_hip
     COMMAND ${HIPCC} ${GL_HIP_LINK_FLAGS} test_block_c_target_hip.o

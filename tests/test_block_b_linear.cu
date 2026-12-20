@@ -1,4 +1,5 @@
 #include "glimmer/kernels/linear.cuh"
+#include "glimmer/prefill/linear.hpp"
 #ifdef GLIMMER_W4_NORM
 #include "glimmer/kernels/attn_prep.cuh"
 #endif
@@ -712,9 +713,9 @@ CpuA8 cpu_quantize(const vector<bf>& x,int m,int k,int phase){
     for(int r=0;r<m;r++){
         float amax=0.f;
         for(int c=0;c<k;c++)amax=fmaxf(amax,fabsf(float(x[(size_t)r*k+c])));
-        float sraw=fmaxf(0x1p-24f,amax/127.f);
-        half sh=half(sraw);
-        q.scale[r]=float(sh);
+        half sh=half(fmaxf(0x1p-24f,amax*(1.f/127.f)));
+        float sraw=float(sh);
+        q.scale[r]=sraw;
         for(int c=0;c<k;c++){
             float v=float(x[(size_t)r*k+c]);
             int z=(int)nearbyintf(v/sraw);
@@ -765,6 +766,41 @@ double cpu_a8_one(const CpuPack& w,const CpuA8& q,int r,int j,double& ab){
     }
     ab=a*fabs(double(q.scale[r]));
     return v*double(q.scale[r]);
+}
+vector<int> cpu_halves(const CpuA8& q,int m){
+    vector<int> hs((size_t)m*4,0);
+    if(q.k>=9984)for(int r=0;r<m;r++)for(int part=0;part<4;part++){
+        int start=(part/2)*9984+19*256+(part&1)*128;
+        if(start+128<=q.k){
+            int sum=0;for(int c=0;c<128;c++)sum+=q.a[(size_t)r*q.k+start+c];
+            hs[(size_t)r*4+part]=sum;
+        }
+    }
+    return hs;
+}
+// CPU reference for the quarters TP tree: per-shard fp32 term chain (double
+// here), each shard multiplied by the row scale, then the 2/4-way tree.
+double cpu_quarters_one(const CpuPack& w,const CpuA8& q,int r,int j,int split,const vector<int>& halves){
+    const int k=q.k,G=w.l.groups(),shard=k/split;
+    const int8_t* ar=q.a.data()+(size_t)r*k;
+    double parts[4]={0,0,0,0};
+    for(int z=0;z<split&&z<4;z++){
+        int low=z*shard,high=low+shard;
+        int gb=low/256,ge=(high+255)/256;
+        if(ge>G)ge=G;
+        for(int g=gb;g<ge;g++){
+            int lo=max(low,g*256-w.l.phase),hi=min(high,min((g+1)*256-w.l.phase,k));
+            if(lo>=hi)continue;
+            int dot=0;for(int c=lo;c<hi;c++)dot+=w.nib(j,c)*int(ar[c]);
+            int asum=(k>=9984&&g==19+(z/2)*39)?halves[(size_t)r*4+z]:q.sums[(size_t)r*G+g];
+            const Params& pp=w.params(j,g);
+            double px=hbits2f(pp.scale),py=hbits2f(pp.offset);
+            parts[z]+=px*(double(dot)+py*double(asum));
+        }
+    }
+    double s=double(q.scale[r]);
+    if(split==2)return parts[0]*s+parts[1]*s;
+    return (parts[0]*s+parts[1]*s)+(parts[2]*s+parts[3]*s);
 }
 vector<bf> cpu_bf16_ref(const CpuPack& w,const vector<bf>& x,int m,int k){
     vector<bf> out((size_t)m*w.l.n);
@@ -1018,6 +1054,537 @@ void model_checks(const Weights& target,const Weights& draft){
             require(fabsf(h1[r].score-best)<=5e-6f,"greedy softcap row "+to_string(r));
         }
         cout<<"[model] greedy head argmax + softcap match\n";
+    }
+    // 8. Engine-shaped jobs: full widths, multi-block/wave, direct, swiglu,
+    //    split compact and quarters (sampled columns vs CPU double).
+    {
+        auto sample=[&](const char* tag,const CpuPack& cw,const CpuA8& q,int m,int n,
+                        const vector<bf>& got,int stride_cols,int how_many,float atol=1e-5f){
+            Rng sr{0x51ed270bu+uint32_t(n)};
+            int bad=0;double mx=0,ratio=0;
+            for(int r=0;r<m;r++)for(int t=0;t<how_many;t++){
+                int j=int((uint32_t(sr.next()*0.5f+0.5f)*float(n-1)))%n;
+                double ab=0;double ref=cpu_a8_one(cw,q,r,j,ab);
+                float g=float(got[(size_t)r*stride_cols+j]);
+                float gref=float(bf(float(ref)));
+                double e=fabs(double(g)-double(gref)),bound=atol+0.008*fabs(double(gref));
+                if(!isfinite(g)||e>bound)bad++;
+                mx=fmax(mx,e);ratio=fmax(ratio,e/bound);
+            }
+            cout<<"[model] "<<tag<<": max_abs="<<mx<<" max_err/bound="<<ratio<<" outside="<<bad<<"\n";
+            require(bad==0,string(tag)+" exceeds CPU bound");
+        };
+        // 8a. QKVG direct, full widths, A8, split=1
+        {
+            Matrix qm=target.matrices().at(root+"self_attn.q_proj");
+            Matrix km=target.matrices().at(root+"self_attn.k_proj");
+            Matrix vm=target.matrices().at(root+"self_attn.v_proj");
+            Matrix gm=target.matrices().at(root+"mlp.gate_proj");
+            Pack pq(pack(qm,{0,qm.n,0,H})),pk(pack(km,{0,km.n,0,H})),
+                 pv(pack(vm,{0,vm.n,0,H})),pg(pack(gm,{0,gm.n,0,H}));
+            vector<bf> x=synth(16*H);
+            Input a(x.data(),H,0);
+            CpuA8 q=cpu_quantize(x,16,H,0);
+            Gpu<bf> dq(16*qm.n),dk(16*km.n),dv(16*vm.n),dg(16*gm.n);
+            Job j;j.m=16;j.count=4;j.a=a.data;
+            j.w[0]=pq.view();j.w[1]=pk.view();j.w[2]=pv.view();j.w[3]=pg.view();
+            j.direct[0]=dq.p;j.direct[1]=dk.p;j.direct[2]=dv.p;j.direct[3]=dg.p;
+            invoke(j);
+            sample("QKVG direct q [16,4096] K=H",CpuPack(pq),q,16,qm.n,dq.read(),qm.n,8);
+            sample("QKVG direct k [16,256] K=H",CpuPack(pk),q,16,km.n,dk.read(),km.n,8);
+            sample("QKVG direct gate [16,19968] K=H",CpuPack(pg),q,16,gm.n,dg.read(),gm.n,8);
+        }
+        // 8b. SwiGLU full width A8, both rounding contracts
+        {
+            Matrix gm=target.matrices().at(root+"mlp.gate_proj");
+            Matrix um=target.matrices().at(root+"mlp.up_proj");
+            Pack pg(pack(gm,{0,gm.n,0,H})),pu(pack(um,{0,um.n,0,H}));
+            CpuPack cg(pg),cu(pu);
+            vector<bf> x=synth(16*H);
+            Input a(x.data(),H,0);
+            CpuA8 q=cpu_quantize(x,16,H,0);
+            for(bool single:{false,true}){
+                Gpu<bf> y(16*gm.n);
+                Job j;j.m=16;j.count=2;j.a=a.data;j.swiglu=true;j.single_silu=single;
+                j.w[0]=pg.view();j.w[1]=pu.view();j.rounded=y.p;
+                invoke(j);
+                auto got=y.read();
+                Rng sr{0x77u+uint32_t(single)};
+                int bad=0;double mx=0;
+                for(int t=0;t<24;t++){
+                    int j0=int((uint32_t(sr.next()*0.5f+0.5f)*float(gm.n-1)))%(gm.n-1);
+                    int r=t%16;
+                    double ag=0,au=0;
+                    double vg=cpu_a8_one(cg,q,r,j0,ag);
+                    double vu=cpu_a8_one(cu,q,r,j0,au);
+                    float ref=float(bf(swish_ref(float(vg),float(vu),single)));
+                    float g=float(got[(size_t)r*gm.n+j0]);
+                    double e=fabs(double(g)-double(ref));
+                    if(!isfinite(g)||e>2e-5+0.008*fabs(ref))bad++;
+                    mx=fmax(mx,e);
+                }
+                cout<<"[model] SwiGLU full [16,I] single="<<single<<": max_abs="<<mx<<" outside="<<bad<<"\n";
+                require(bad==0,"SwiGLU full-width deviates");
+            }
+        }
+        // 8c. o_proj/down full width: split compact and quarters
+        {
+            Matrix om=target.matrices().at(root+"self_attn.o_proj");
+            Matrix dm=target.matrices().at(root+"mlp.down_proj");
+            // o_proj [6656, 4096], down_proj [6656, 19968]
+            Pack po(pack(om,{0,om.n,0,om.k})),pd(pack(dm,{0,dm.n,0,dm.k}));
+            CpuPack co(po),cd(pd);
+            vector<bf> xo=synth(16*om.k),xd=synth(16*dm.k);
+            Input ao(xo.data(),om.k,0),ad(xd.data(),dm.k,0);
+            CpuA8 qo=cpu_quantize(xo,16,om.k,0),qd=cpu_quantize(xd,16,dm.k,0);
+            for(bool quarters:{false,true}){
+                Gpu<bf> yo(16*om.n),yd(16*dm.n);
+                Gpu<int> halves(16*4);
+                for(int pass=0;pass<2;pass++){
+                    const bool down=pass==1;
+                    Pack& pp=down?pd:po; CpuPack& cc=down?cd:co;
+                    CpuA8& qq=down?qd:qo; Gpu<bf>& yy=down?yd:yo;
+                    Job j;j.m=16;j.count=1;j.w[0]=pp.view();
+                    j.a=down?ad.data:ao.data;
+                    j.rounded=yy.p;
+                    j.tile=0;
+                    if(quarters){
+                        j.split=4;j.compact=true;j.quarters=true;j.half_sums=halves.p;
+                    }else{
+                        j.split=4;j.compact=true;
+                    }
+                    invoke(j);
+                    auto got=yy.read();
+                    // sampled columns against full CPU double reference
+                    Rng sr{0x3bd1u+(down?1u:0u)+(quarters?7u:0u)};
+                    int bad=0;double mx=0;
+                    int n=down?dm.n:om.n;
+                    for(int t=0;t<24;t++){
+                        int r=t%16;
+                        int j0=int((uint32_t(sr.next()*0.5f+0.5f)*float(n-1)))%(n-1);
+                        double ab=0;double ref=cpu_a8_one(cc,qq,r,j0,ab);
+                        float g=float(got[(size_t)r*n+j0]);
+                        float gref=float(bf(float(ref)));
+                        double e=fabs(double(g)-double(gref));
+                        double bound=2e-5+0.008*fabs(double(gref));
+                        if(!isfinite(g)||e>bound)bad++;
+                        mx=fmax(mx,e);
+                    }
+                    cout<<"[model] "<<(down?"down":"o")<<" full [16,6656] split=4 compact=1 quarters="<<quarters
+                        <<": max_abs="<<mx<<" outside="<<bad<<"\n";
+                    require(bad==0,"row projection full-width deviates");
+                }
+            }
+        }
+    }
+    // 8d. Partial-row m=6 engine-shaped jobs against CPU
+    {
+        auto sample6=[&](const char* tag,const CpuPack& cw,const CpuA8& q,int m,int n,
+                         const vector<bf>& got,int stride_cols){
+            Rng sr{0x91a3u+uint32_t(n)};
+            int bad=0;double mx=0;
+            for(int r=0;r<m;r++)for(int t=0;t<8;t++){
+                int j=int((uint32_t(sr.next()*0.5f+0.5f)*float(n-1)))%(n-1);
+                double ab=0;double ref=cpu_a8_one(cw,q,r,j,ab);
+                float g=float(got[(size_t)r*stride_cols+j]);
+                float gref=float(bf(float(ref)));
+                double e=fabs(double(g)-double(gref)),bound=1e-5+0.008*fabs(double(gref));
+                if(!isfinite(g)||e>bound)bad++;
+                mx=fmax(mx,e);
+            }
+            cout<<"[model] "<<tag<<" (m="<<m<<"): max_abs="<<mx<<" outside="<<bad<<"\n";
+            require(bad==0,string(tag)+" m=6 deviates");
+        };
+        Matrix gm=target.matrices().at(root+"mlp.gate_proj");
+        Matrix um=target.matrices().at(root+"mlp.up_proj");
+        Matrix om=target.matrices().at(root+"self_attn.o_proj");
+        Matrix dm=target.matrices().at(root+"mlp.down_proj");
+        Matrix qm=target.matrices().at(root+"self_attn.q_proj");
+        Pack pg(pack(gm,{0,gm.n,0,H})),pu(pack(um,{0,um.n,0,H}));
+        Pack po(pack(om,{0,om.n,0,om.k})),pd(pack(dm,{0,dm.n,0,dm.k}));
+        Pack pq(pack(qm,{0,qm.n,0,H}));
+        for(int m:{6}){
+            vector<bf> x=synth(m*H);
+            Input a(x.data(),H,0);
+            CpuA8 q=cpu_quantize(x,m,H,0);
+            {
+                Gpu<bf> y(m*gm.n);
+                Job j;j.m=m;j.count=2;j.a=a.data;j.swiglu=true;j.single_silu=true;
+                j.w[0]=pg.view();j.w[1]=pu.view();j.rounded=y.p;invoke(j);
+                auto got=y.read();
+                CpuPack cg(pg),cu(pu);
+                Rng sr{0x5u+uint32_t(m)};
+                int bad=0;double mx=0;
+                for(int t=0;t<24;t++){
+                    int r=t%m;int j0=int((uint32_t(sr.next()*0.5f+0.5f)*float(gm.n-1)))%(gm.n-1);
+                    double ag=0,au=0;
+                    double vg=cpu_a8_one(cg,q,r,j0,ag),vu=cpu_a8_one(cu,q,r,j0,au);
+                    float ref=float(bf(swish_ref(float(vg),float(vu),true)));
+                    float g=float(got[(size_t)r*gm.n+j0]);
+                    double e=fabs(double(g)-double(ref));
+                    if(!isfinite(g)||e>2e-5+0.008*fabs(ref))bad++;
+                    mx=fmax(mx,e);
+                }
+                cout<<"[model] SwiGLU full m="<<m<<": max_abs="<<mx<<" outside="<<bad<<"\n";
+                require(bad==0,"SwiGLU partial-row deviates");
+            }
+            {
+                vector<bf> xo=synth(m*om.k); Input ao(xo.data(),om.k,0);
+                CpuA8 qo=cpu_quantize(xo,m,om.k,0);
+                Gpu<bf> y(m*om.n); Gpu<int> halves(m*4);
+                Job j;j.m=m;j.w[0]=po.view();j.a=ao.data;j.rounded=y.p;
+                j.split=4;j.compact=true;j.quarters=true;j.half_sums=halves.p;invoke(j);
+                auto got=y.read();
+                CpuPack co(po);
+                Rng sr{0x41u+uint32_t(m)};
+                int bad=0;
+                for(int t=0;t<16;t++){
+                    int r=t%m;int j0=int((uint32_t(sr.next()*0.5f+0.5f)*float(om.n-1)))%(om.n-1);
+                    double ab=0;double ref=cpu_a8_one(co,qo,r,j0,ab);
+                    float g=float(got[(size_t)r*om.n+j0]);
+                    float gref=float(bf(float(ref)));
+                    if(fabs(double(g)-double(gref))>2e-5+0.008*fabs(double(gref)))bad++;
+                }
+                cout<<"[model] o quarters m="<<m<<": outside="<<bad<<"\n";
+                require(bad==0,"o quarters partial-row deviates");
+            }
+        }
+        // m=6 QKVG direct q
+        {
+            int m=6;
+            vector<bf> x=synth(m*H); Input a(x.data(),H,0); CpuA8 q=cpu_quantize(x,m,H,0);
+            Gpu<bf> y(m*qm.n);
+            Job j;j.m=m;j.w[0]=pq.view();j.a=a.data;j.rounded=y.p;invoke(j);
+            sample6("q_proj full",CpuPack(pq),q,m,qm.n,y.read(),qm.n);
+        }
+    }
+    // 9. Partial-row jobs (m=6): head greedy/draft16 against CPU
+    {
+        Matrix lm=target.matrices().at("lm_head");
+        constexpr int NS=1024,BASE=12345;
+        Pack p(pack(lm,{BASE,NS,0,H}));
+        CpuPack cl(p);
+        vector<bf> x=synth(6*H);
+        Input a(x.data(),H,0);
+        CpuA8 q=cpu_quantize(x,6,H,0);
+        Gpu<Hit> hg(6),h16(6*16);
+        Job g;g.m=6;g.w[0]=p.view();g.a=a.data;g.head=Head::greedy;g.base_id=BASE;g.top=hg.p;invoke(g);
+        Job d;d.m=6;d.w[0]=p.view();d.a=a.data;d.head=Head::draft16;d.base_id=BASE;d.top=h16.p;invoke(d);
+        auto G=hg.read(),H16=h16.read();
+        for(int r=0;r<6;r++){
+            vector<pair<float,int>> v(NS);
+            for(int c=0;c<NS;c++){
+                double ab=0;double ref=cpu_a8_one(cl,q,r,c,ab);
+                float sc=float(bf(float(ref)));
+                float y=20.f*tanhf((sc*0.19611613513818404f)/20.f);
+                v[c]={y,c};
+            }
+            int best=0;
+            for(int c=1;c<NS;c++)if(v[c].first>v[best].first||(v[c].first==v[best].first&&c<best))best=c;
+            require(G[r].id==BASE+best,"partial-row greedy id");
+            require(fabsf(G[r].score-v[best].first)<=5e-6f,"partial-row greedy score");
+            vector<pair<float,int>> srt(NS);
+            for(int c=0;c<NS;c++){
+                double ab=0;double ref=cpu_a8_one(cl,q,r,c,ab);
+                srt[c]={float(bf(float(ref))),c};
+            }
+            partial_sort(srt.begin(),srt.begin()+16,srt.end(),[](auto&a,auto&b){
+                return a.first==b.first?a.second<b.second:a.first>b.first;});
+            for(int k=0;k<16;k++){
+                require(H16[r*16+k].id==BASE+srt[k].second,"partial-row draft16 id");
+                require(H16[r*16+k].score==srt[k].first,"partial-row draft16 score");
+            }
+        }
+        cout<<"[model] head m=6 greedy/draft16 match CPU over ["<<BASE<<","<<BASE+NS<<")\n";
+    }
+    // 10. Contract coverage: split/compact/group terms, quarters tree, direct
+    // QKVG, BF16 q_split, swiglu_a8, prefill::Linear, validation edges.
+    {
+        auto check_cols=[&](const char* tag,const vector<bf>& got,const CpuPack& cw,const CpuA8& q,
+                            int m,int n,int samples,const vector<int>* halves,int split,bool quarters){
+            Rng sr{uint32_t(n)*131u+uint32_t(m)*7u+uint32_t(split)*3u+(quarters?91u:0u)};
+            int bad=0;double mx=0,worst=0;
+            for(int t=0;t<samples;t++){
+                int r=int(uint32_t(sr.next()*0.5f+0.5f)*float(m-1))%(m-1);
+                int j=int(uint32_t(sr.next()*0.5f+0.5f)*float(n-1))%(n-1);
+                double ab=0;
+                double ref=quarters?cpu_quarters_one(cw,q,r,j,split,*halves)
+                                   :cpu_a8_one(cw,q,r,j,ab);
+                float g=float(got[(size_t)r*n+j]);
+                float gref=float(bf(float(ref)));
+                double e=fabs(double(g)-double(gref)),bound=3e-5+0.02*fabs(double(gref));
+                if(!isfinite(g)||e>bound)bad++;
+                mx=fmax(mx,e);worst=fmax(worst,e/bound);
+            }
+            cout<<"[model] "<<tag<<": max_abs="<<mx<<" max_err/bound="<<worst<<" outside="<<bad<<"/"<<samples<<"\n";
+            require(bad==0,string(tag)+" deviates");
+        };
+        // 10a. A8 down full width: non-compact splits bitwise, compact splits vs CPU
+        {
+            Matrix dm=target.matrices().at(root+"mlp.down_proj");
+            Pack pd(pack(dm,{0,dm.n,0,dm.k}));
+            CpuPack cd(pd);
+            vector<bf> xd=synth(16*dm.k);
+            Input ad(xd.data(),dm.k,0);
+            CpuA8 qd=cpu_quantize(xd,16,dm.k,0);
+            auto run_a8=[&](int split,bool compact,Gpu<bf>& y){
+                Job j;j.m=16;j.w[0]=pd.view();j.a=ad.data;j.rounded=y.p;
+                j.split=split;j.compact=compact;invoke(j);
+            };
+            Gpu<bf> y4(16*dm.n),y8(16*dm.n),yr(16*dm.n);
+            run_a8(4,false,y4);run_a8(8,false,y8);run_a8(8,false,yr);
+            auto v4=y4.read(),v8=y8.read(),vr=yr.read();
+            require(!memcmp(v4.data(),v8.data(),v4.size()*2),"A8 non-compact split4 != split8");
+            require(!memcmp(v8.data(),vr.data(),v8.size()*2),"A8 non-compact not repeatable");
+            cout<<"[model] A8 non-compact down full: split4 == split8 == repeat (bitwise)\n";
+            for(int mm:{1,14}){
+                Gpu<bf> ym(16*dm.n);
+                Job j;j.m=mm;j.w[0]=pd.view();j.a=ad.data;j.rounded=ym.p;j.split=4;j.compact=false;invoke(j);
+                auto vv=ym.read();
+                require(!memcmp(vv.data(),v4.data(),(size_t)dm.n*2),"m-independence split job differs");
+            }
+            cout<<"[model] A8 split job m=1/14 row0 == m=16 row0 (bitwise)\n";
+            check_cols("A8 non-compact split4 down full",v4,cd,qd,16,dm.n,24,nullptr,4,false);
+            for(int sp:{2,4,8}){
+                run_a8(sp,true,y4);
+                auto v=y4.read();
+                check_cols((string("A8 compact split")+to_string(sp)+" down full").c_str(),v,cd,qd,16,dm.n,24,nullptr,sp,false);
+            }
+        }
+        // 10a2. quarters tree geometry (edge groups k>=9984 and plain k)
+        {
+            auto test_q=[&](const char* tag,const Matrix& mat,int col0,int k,int split){
+                Pack p(pack(mat,{0,64,col0,k}));
+                CpuPack cw(p);
+                vector<bf> x=synth(16*k);
+                Input a(x.data(),k,0);
+                CpuA8 q=cpu_quantize(x,16,k,0);
+                vector<int> halves=cpu_halves(q,16);
+                Gpu<int> hg(16*4);
+                Gpu<bf> y(16*64);
+                Job j;j.m=16;j.w[0]=p.view();j.a=a.data;j.rounded=y.p;
+                j.split=split;j.compact=true;j.quarters=true;j.half_sums=hg.p;
+                invoke(j);
+                auto yv=y.read();
+                check_cols(tag,yv,cw,q,16,64,16,&halves,split,true);
+                for(int mm:{1,14}){
+                    Gpu<bf> ym(16*64);
+                    Job k;j.m=mm;k.w[0]=p.view();k.a=a.data;k.rounded=ym.p;
+                    k.split=split;k.compact=true;k.quarters=true;k.half_sums=hg.p;
+                    invoke(k);
+                    auto vv=ym.read();
+                    require(!memcmp(vv.data(),yv.data(),(size_t)64*2),"m-independence quarters differs");
+                }
+            };
+            test_q("quarters o_proj k=4096 split4",target.matrices().at(root+"self_attn.o_proj"),0,4096,4);
+            test_q("quarters o_proj k=2048 split2",target.matrices().at(root+"self_attn.o_proj"),0,2048,2);
+            test_q("quarters down k=19968 split4",target.matrices().at(root+"mlp.down_proj"),0,19968,4);
+            test_q("quarters down k=9984 split2",target.matrices().at(root+"mlp.down_proj"),0,9984,2);
+        }
+        // 10b. A8 swiglu full width: group-mode (non-compact) and compact splits
+        {
+            Matrix gm=target.matrices().at(root+"mlp.gate_proj");
+            Matrix um=target.matrices().at(root+"mlp.up_proj");
+            Pack pg(pack(gm,{0,I,0,H})),pu(pack(um,{0,I,0,H}));
+            CpuPack cg(pg),cu(pu);
+            vector<bf> x=synth(16*H);
+            Input a(x.data(),H,0);
+            CpuA8 q=cpu_quantize(x,16,H,0);
+            auto swi_check=[&](const char* tag,const vector<bf>& got,int split){
+                Rng sr{0x77u+uint32_t(split)};
+                int bad=0;double mx=0;
+                for(int t=0;t<40;t++){
+                    int r=int(uint32_t(sr.next()*0.5f+0.5f)*15.99f)%16;
+                    int j=int(uint32_t(sr.next()*0.5f+0.5f)*float(gm.n-1))%(gm.n-1);
+                    double ag=0,au=0;
+                    float vg=float(cpu_a8_one(cg,q,r,j,ag)),vu=float(cpu_a8_one(cu,q,r,j,au));
+                    float ref=swish_ref(vg,vu,true);
+                    float g=float(got[(size_t)r*gm.n+j]);
+                    double e=fabs(double(g)-double(ref)),bound=3e-5+0.02*fabs(double(ref));
+                    if(!isfinite(g)||e>bound)bad++;
+                    mx=fmax(mx,e);
+                }
+                cout<<"[model] "<<tag<<": max_abs="<<mx<<" outside="<<bad<<"/40\n";
+                require(bad==0,string(tag)+" deviates");
+            };
+            Gpu<bf> yn4(16*I),yn8(16*I),yc4(16*I);
+            auto run_swi=[&](int split,bool compact,Gpu<bf>& y){
+                Job j;j.m=16;j.count=2;j.a=a.data;j.swiglu=true;j.single_silu=true;
+                j.w[0]=pg.view();j.w[1]=pu.view();j.rounded=y.p;
+                j.split=split;j.compact=compact;invoke(j);
+            };
+            run_swi(4,false,yn4);run_swi(8,false,yn8);
+            auto n4=yn4.read(),n8=yn8.read();
+            require(!memcmp(n4.data(),n8.data(),n4.size()*2),"A8 swiglu non-compact split4 != split8");
+            cout<<"[model] A8 swiglu non-compact split4 == split8 (bitwise)\n";
+            swi_check("A8 swiglu non-compact split4 full",n4,4);
+            run_swi(4,true,yc4);
+            swi_check("A8 swiglu compact split4 full",yc4.read(),4);
+        }
+        // 10c. QKVG direct full widths: compact split4 vs CPU; non-compact 4 == 8 bitwise
+        {
+            Pack pq(pack(target.matrices().at(root+"self_attn.q_proj"),{0,4096,0,H}));
+            Pack pk(pack(target.matrices().at(root+"self_attn.k_proj"),{0,256,0,H}));
+            Pack pv(pack(target.matrices().at(root+"self_attn.v_proj"),{0,256,0,H}));
+            Pack pgg(pack(target.matrices().at(root+"mlp.gate_proj"),{0,4096,0,H}));
+            vector<bf> x=synth(16*H);
+            Input a(x.data(),H,0);
+            CpuA8 q=cpu_quantize(x,16,H,0);
+            Gpu<bf> oq(16*4096),ok(16*256),ov(16*256),og(16*4096);
+            auto build=[&](int split,bool compact){
+                Job j;j.m=16;j.count=4;j.a=a.data;j.split=split;j.compact=compact;
+                j.w[0]=pq.view();j.w[1]=pk.view();j.w[2]=pv.view();j.w[3]=pgg.view();
+                j.direct[0]=oq.p;j.direct[1]=ok.p;j.direct[2]=ov.p;j.direct[3]=og.p;
+                return j;
+            };
+            Job j4=build(4,false);invoke(j4);
+            auto q4=oq.read(),k4=ok.read(),v4=ov.read(),g4=og.read();
+            Job j8=build(8,false);invoke(j8);
+            auto q8=oq.read(),k8=ok.read(),v8=ov.read(),g8=og.read();
+            require(!memcmp(q4.data(),q8.data(),q4.size()*2),"QKVG non-compact q split4!=8");
+            require(!memcmp(k4.data(),k8.data(),k4.size()*2),"QKVG non-compact k split4!=8");
+            require(!memcmp(v4.data(),v8.data(),v4.size()*2),"QKVG non-compact v split4!=8");
+            require(!memcmp(g4.data(),g8.data(),g4.size()*2),"QKVG non-compact gate split4!=8");
+            cout<<"[model] QKVG direct non-compact split4 == split8 (bitwise) for q/k/v/gate\n";
+            Job jc=build(4,true);invoke(jc);
+            CpuPack cq(pq),ck(pk),cv(pv),cgg(pgg);
+            check_cols("QKVG direct compact q",oq.read(),cq,q,16,4096,16,nullptr,4,false);
+            check_cols("QKVG direct compact k",ok.read(),ck,q,16,256,16,nullptr,4,false);
+            check_cols("QKVG direct compact v",ov.read(),cv,q,16,256,16,nullptr,4,false);
+            check_cols("QKVG direct compact gate",og.read(),cgg,q,16,4096,16,nullptr,4,false);
+        }
+        // 10d. q_split (BF16 draft QKV): bitwise vs separate split jobs
+        {
+            vector<bf> x=synth(16*H);
+            Gpu<bf> xd(16*H,x.data());
+            Pack pq(pack(draft.matrices().at("layers.0.self_attn.q_proj"),{0,4096,0,H}));
+            Pack pk(pack(draft.matrices().at("layers.0.self_attn.k_proj"),{0,1024,0,H}));
+            Pack pv(pack(draft.matrices().at("layers.0.self_attn.v_proj"),{0,1024,0,H}));
+            Gpu<bf> sq(16*4096),sk(16*1024),sv(16*1024);
+            { Job j;j.m=16;j.x=xd.p;j.w[0]=pq.view();j.rounded=sq.p;j.split=4;invoke(j); }
+            { Job j;j.m=16;j.x=xd.p;j.w[0]=pk.view();j.rounded=sk.p;j.split=8;invoke(j); }
+            { Job j;j.m=16;j.x=xd.p;j.w[0]=pv.view();j.rounded=sv.p;j.split=8;invoke(j); }
+            Gpu<bf> fq(16*4096),fk(16*1024),fv(16*1024);
+            Job f;f.m=16;f.x=xd.p;f.count=3;f.split=8;f.q_split=4;
+            f.w[0]=pq.view();f.w[1]=pk.view();f.w[2]=pv.view();
+            f.direct[0]=fq.p;f.direct[1]=fk.p;f.direct[2]=fv.p;invoke(f);
+            auto A=sq.read(),B=fq.read();require(!memcmp(A.data(),B.data(),A.size()*2),"q_split q != split4");
+            auto C=sk.read(),D=fk.read();require(!memcmp(C.data(),D.data(),C.size()*2),"q_split k != split8");
+            auto E=sv.read(),F=fv.read();require(!memcmp(E.data(),F.data(),E.size()*2),"q_split v != split8");
+            cout<<"[model] q_split (split8/q_split4) == separate (q split4, k/v split8) bitwise\n";
+            Job bad=f;bad.q_split=9;
+            Gpu<uint8_t> sc(workspace(bad)+64);
+            require(launch(bad,sc.p,sc.n)==cudaErrorInvalidValue,"q_split>split accepted");
+        }
+        // 10e. swiglu_a8 vs swiglu + quantize contract
+        {
+            Matrix gm=target.matrices().at(root+"mlp.gate_proj");
+            Matrix um=target.matrices().at(root+"mlp.up_proj");
+            Pack pg(pack(gm,{0,I,0,H})),pu(pack(um,{0,I,0,H}));
+            vector<bf> x=synth(16*H);
+            Input a(x.data(),H,0);
+            Gpu<bf> y(16*I);
+            Job j;j.m=16;j.count=2;j.swiglu=true;j.single_silu=true;j.a=a.data;
+            j.w[0]=pg.view();j.w[1]=pu.view();j.rounded=y.p;invoke(j);
+            auto yv=y.read();
+            Input qout(yv.data(),I,0);
+            Gpu<int8_t> da(16*I);Gpu<half> ds(16);Gpu<int> dsum(16*78);Gpu<float> peaks(16*156);
+            A8 dst{da.p,ds.p,dsum.p};
+            CUDA(swiglu_a8(j,dst,peaks.p));
+            CUDA(cudaDeviceSynchronize());
+            auto aout=da.read();
+            auto sout=ds.read();
+            auto sumout=dsum.read();
+            auto pv=peaks.read();
+            auto qa=qout.a.read();
+            auto qs=qout.scale.read();
+            auto qsum=qout.sums.read();
+            require(!memcmp(aout.data(),qa.data(),qa.size()),"swiglu_a8 codes != quantize(swiglu)");
+            require(!memcmp(sout.data(),qs.data(),qs.size()*sizeof(half)),"swiglu_a8 scale != quantize");
+            require(!memcmp(sumout.data(),qsum.data(),qsum.size()*sizeof(int)),"swiglu_a8 sums != quantize");
+            int pbad=0;
+            for(int r=0;r<16;r++)for(int c=0;c<156;c++){
+                float ref=0;
+                for(int i=0;i<128;i++)ref=fmaxf(ref,fabsf(float(yv[(size_t)r*I+c*128+i])));
+                if(ref!=pv[(size_t)r*156+c])pbad++;
+            }
+            require(pbad==0,"swiglu_a8 peaks mismatch");
+            cout<<"[model] swiglu_a8: codes/scale/sums == quantize(swiglu), peaks chunk-max exact\n";
+        }
+        // 10f. prefill::Linear m=256 via Method::Exact/Blocks
+        {
+            using glimmer::prefill::Method;
+            Matrix om=target.matrices().at(root+"self_attn.o_proj");
+            const int k=4096,n=64,m=256,G=(k+255)/256;
+            Pack p(pack(om,{0,n,0,k}));
+            CpuPack cp(p);
+            vector<bf> x=synth(m*k);
+            Gpu<bf> xg(m*k,x.data());
+            Gpu<int8_t> ga(m*k);Gpu<half> gs(m);Gpu<int> gsum(m*G);
+            for(int r=0;r<m;r+=128){
+                A8 qr{ga.p+(size_t)r*k,gs.p+r,gsum.p+(size_t)r*G};
+                CUDA(quantize(xg.p+(size_t)r*k,128,k,0,qr,nullptr,nullptr));
+            }
+            CpuA8 q=cpu_quantize(x,m,k,0);
+            Gpu<bf> y(m*n);
+            Job j;j.m=m;j.w[0]=p.view();j.a={ga.p,gs.p,gsum.p};
+            j.rounded=y.p;j.split=4;j.compact=true;
+            Gpu<uint8_t> scratch(16<<20);
+            require(launch(j,scratch.p,scratch.n)==cudaErrorInvalidValue,"m=256 accepted by launch");
+            glimmer::prefill::Linear ex(Method::Exact,128),bl(Method::Blocks,128);
+            CUDA(ex.run(j,scratch.p,scratch.n,nullptr,false));
+            auto got=y.read();
+            Rng sr{0x5151u};
+            int bad=0;
+            for(int t=0;t<32;t++){
+                int r=int(uint32_t(sr.next()*0.5f+0.5f)*float(m-1))%(m-1);
+                int jc=int(uint32_t(sr.next()*0.5f+0.5f)*float(n-1))%(n-1);
+                double ab=0;double ref=cpu_a8_one(cp,q,r,jc,ab);
+                float gref=float(bf(float(ref)));
+                float g=float(got[(size_t)r*n+jc]);
+                if(!isfinite(g)||fabs(double(g)-double(gref))>3e-5+0.02*fabs(double(gref)))bad++;
+            }
+            require(bad==0,"prefill::Linear Exact m=256 deviates");
+            vector<bf> exv=got;
+            CUDA(bl.run(j,scratch.p,scratch.n,nullptr,false));
+            auto gotb=y.read();
+            require(!memcmp(exv.data(),gotb.data(),exv.size()*2),"prefill Exact != Blocks");
+            cout<<"[model] prefill::Linear m=256 Exact/Blocks split4 compact: CPU ok, Exact==Blocks\n";
+            bool threw=false;
+            try{ glimmer::prefill::Linear lt(Method::LtBF16,128);(void)lt; }
+            catch(const std::exception&){threw=true;}
+            require(threw,"Lt method ctor did not throw");
+            Job sh=j;sh.m=128;
+            require(ex.run(sh,scratch.p,scratch.n,nullptr,false)==cudaErrorInvalidValue,"prefill accepted m=128");
+        }
+        // 10g. validation edges
+        {
+            Matrix om=target.matrices().at(root+"self_attn.o_proj");
+            Pack pk(pack(om,{0,16,0,4096}));
+            vector<bf> x=synth(16*4096);
+            Input a(x.data(),4096,0);
+            Gpu<bf> y(64*16);Gpu<int> halves(16*4);
+            {
+                Job j;j.m=32;j.w[0]=pk.view();j.a=a.data;j.rounded=y.p;
+                Gpu<uint8_t> sc(1<<20);
+                require(launch(j,sc.p,sc.n)==cudaErrorInvalidValue,"m=32 accepted");
+            }
+            {
+                Job j;j.m=16;j.w[0]=pk.view();j.a=a.data;j.rounded=y.p;
+                j.split=2;j.compact=true;j.quarters=true;j.half_sums=halves.p;
+                require(launch(j,nullptr,0)==cudaErrorInvalidValue,"bad quarters k accepted");
+            }
+            {
+                Job j;j.m=2;j.count=2;j.swiglu=true;j.w[0]=pk.view();j.w[1]=pk.view();
+                j.a=a.data;j.rounded=y.p;
+                require(launch(j,nullptr,0)==cudaErrorInvalidValue,"swiglu m=2 accepted");
+            }
+            {
+                Job j;j.m=16;j.w[0]=pk.view();j.a=a.data;j.head=Head::greedy;
+                require(launch(j,nullptr,0)==cudaErrorInvalidValue,"head without top accepted");
+            }
+            cout<<"[model] launch validation edge cases rejected\n";
+        }
     }
     cout<<"PASS Block B model-weight CPU-reference checks\n";
 }
