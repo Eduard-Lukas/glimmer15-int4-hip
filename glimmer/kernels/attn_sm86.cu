@@ -1,4 +1,5 @@
 #include "attn_parallel.cuh"
+#include "attn_wmma.cuh"
 #include <math_constants.h>
 #include <cstdlib>
 #include "norm_internal.cuh"
@@ -268,7 +269,13 @@ void attention(Cache c,int m,int chunk,const B *q,const B *gate,B *out,
     // populated tiles, GQA sharing wins back throughput.
     static const int slab=getenv("GLIMMER_SLAB")?atoi(getenv("GLIMMER_SLAB")):-1;
     const bool few=splits(c,chunk)*c.heads<=82;
-    if((slab>=0?slab:few)&&!ordered&&!override_gqa&&!grouped&&!plain&&m==16&&chunk==256){
+    static const bool no_wmma=getenv("GLIMMER_WMMA_ATTN")&&atoi(getenv("GLIMMER_WMMA_ATTN"))==0;
+    const bool wmma=!no_wmma&&!c.global&&!ordered&&!grouped&&!plain&&!override_gqa&&slab<=0
+                    &&m<=128&&chunk==256&&c.bucket>=512;
+    if(wmma){
+        dim3 grid(splits(c,chunk),c.heads,(m+15)/16);
+        wmma_decode_attn<<<grid,256,0,stream>>>(c,m,q,p);
+    }else if((slab>=0?slab:few)&&!ordered&&!override_gqa&&!grouped&&!plain&&m==16&&chunk==256){
         dim3 grid(splits(c,chunk),c.heads);
         (c.global?parallel_slab<true>:parallel_slab<false>)
             <<<grid,512,0,stream>>>(c,q,p);
