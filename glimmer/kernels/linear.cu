@@ -390,6 +390,19 @@ __device__ __forceinline__ void bf16_decode_lut32(uint4 raw,const __bf16* r,bf16
     bf16_lut4(raw.z>>16,r,fo,2);
     bf16_lut4(raw.w>>16,r,fo,3);
 }
+__device__ __forceinline__ void bf16_decode_lut_half(uint4 raw,bool hi,const __bf16* r,bf16x16_t& f){
+    if(!hi){
+        bf16_lut4(raw.x&0xffffu,r,f,0);
+        bf16_lut4(raw.y&0xffffu,r,f,1);
+        bf16_lut4(raw.z&0xffffu,r,f,2);
+        bf16_lut4(raw.w&0xffffu,r,f,3);
+    }else{
+        bf16_lut4(raw.x>>16,r,f,0);
+        bf16_lut4(raw.y>>16,r,f,1);
+        bf16_lut4(raw.z>>16,r,f,2);
+        bf16_lut4(raw.w>>16,r,f,3);
+    }
+}
 // ---- BF16 segment kernel (W4A16) ----------------------------------------
 template<bool SWI>
 __global__ void bf16_seg_kernel(Job job,Shape sh,float* partial,int segments){
@@ -455,19 +468,20 @@ __global__ void bf16_seg_kernel(Job job,Shape sh,float* partial,int segments){
             const __bf16* l0=&r0[lane_lo*17];
             const __bf16* l1=SWI?&r1[lane_lo*17]:nullptr;
             for(;kt<gend;kt+=32){
-                bf16x16_t ae,ao,be,bo;
+                bf16x16_t ae,ao,f;
                 load_bf16_frag_x(job.x,a_row,k,kt,job.m,ae);
                 load_bf16_frag_x(job.x,a_row,k,kt+16,job.m,ao);
                 uint4 raw0=load_w32_raw(w0,wrow,kt);
-                bf16_decode_lut32(raw0,l0,be,bo);
-                acc=wmma_bf16(ae,be,acc);
-                acc=wmma_bf16(ao,bo,acc);
+                uint4 raw1=SWI?load_w32_raw(*w1,wrow,kt):make_uint4(0,0,0,0);
+                bf16_decode_lut_half(raw0,false,l0,f);
+                acc=wmma_bf16(ae,f,acc);
+                bf16_decode_lut_half(raw0,true,l0,f);
+                acc=wmma_bf16(ao,f,acc);
                 if(SWI){
-                    bf16x16_t ce,co;
-                    uint4 raw1=load_w32_raw(*w1,wrow,kt);
-                    bf16_decode_lut32(raw1,l1,ce,co);
-                    accb=wmma_bf16(ae,ce,accb);
-                    accb=wmma_bf16(ao,co,accb);
+                    bf16_decode_lut_half(raw1,false,l1,f);
+                    accb=wmma_bf16(ae,f,accb);
+                    bf16_decode_lut_half(raw1,true,l1,f);
+                    accb=wmma_bf16(ao,f,accb);
                 }
             }
             __syncwarp();

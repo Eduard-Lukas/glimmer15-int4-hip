@@ -180,7 +180,7 @@ struct Mesh {
         vector<int> ids;for(int i=0;i<n;++i)ids.push_back(i);
         bool peer=c::probe(ids);
         require(all.init(ids,peer),"TP init");
-        if(all.direct()&&env("GLIMMER_PP_RSAG",1)&&env("GLIMMER_PREFILL",512)>128)
+        if(all.direct()&&env("GLIMMER_PP_RSAG",1)&&env("GLIMMER_PREFILL",128)>128)
             large.init(n);
         paired=n==4&&(hybrid||env("GLIMMER_DRAFT_TP",1)==2);
         if(paired)for(int i=0;i<2;++i)require(pairs[i].init({2*i,2*i+1},peer),"TP pair init");
@@ -313,7 +313,7 @@ struct Rank: t::Linear {
         require(proposal>=-1&&proposal<=15,"invalid proposal mask");
         link=mesh.large.links[id];
         full=mesh.all[id];attn=na<n?mesh.pairs[id/2][id%2]:full;
-        batch=((teacher&&!env("GLIMMER_TF_WIDE",0))||sim||directed||getenv("GLIMMER_AUDIT"))?16:env("GLIMMER_PREFILL",512);
+        batch=((teacher&&!env("GLIMMER_TF_WIDE",0))||sim||directed||getenv("GLIMMER_AUDIT"))?16:env("GLIMMER_PREFILL",128);
         require(batch==16||batch==64||batch==128||batch==256||batch==512,"invalid prefill width");
         if(batch>128){
             string method=getenv("GLIMMER_PP_METHOD")?getenv("GLIMMER_PP_METHOD"):"exact";
