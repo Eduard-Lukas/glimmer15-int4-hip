@@ -677,6 +677,351 @@ void wave3(const Weights& target,const Weights& draft,bool sweep,bool decode){
     if(decode)cout<<"PASS M1 W4A8, M16 FP32 vs tile32 and BF16 conv, real packed weights\n";
     else cout<<"PASS M64/M128 vs M16 FP32 and BF16 conv, real packed weights\n";
 }
+// ---------------------------------------------------------------------------
+// Model-based CPU-reference checks. They replace the private sm86 fixture
+// tensors: inputs are deterministic synthetic BF16 values and every expected
+// value is recomputed from the real packed weights (packed-int4 /
+// packed-int4-assistant), so the suite runs on gfx1100 without fixtures.
+// ---------------------------------------------------------------------------
+inline float hbits2f(uint16_t u){ half h; memcpy(&h,&u,sizeof(h)); return float(h); }
+inline float bfround(float x){ return float(bf(x)); }
+
+struct CpuPack {
+    Layout l;
+    vector<uint8_t> codes;
+    vector<Params> meta;
+    explicit CpuPack(const Pack& p):l(p.l),codes(p.c.read()),meta(p.meta.read()){}
+    int nib(int row,int col)const{return (codes[l.code(row,col)]>>(4*(col&1)))&15;}
+    Params params(int row,int g)const{return meta[(size_t(row/8)*l.groups()+g)*8+(row&7)];}
+    float weight(int row,int col)const{
+        const int g=(l.phase+col)/256;
+        const Params& p=params(row,g);
+        return (float(nib(row,col))+hbits2f(p.offset))*hbits2f(p.scale);
+    }
+};
+struct CpuA8 {
+    int m=0,k=0,phase=0;
+    vector<int8_t> a;
+    vector<float> scale;
+    vector<int> sums;
+    int groups()const{return (phase+k+255)/256;}
+};
+CpuA8 cpu_quantize(const vector<bf>& x,int m,int k,int phase){
+    CpuA8 q;q.m=m;q.k=k;q.phase=phase;q.a.resize((size_t)m*k);q.scale.resize(m);
+    const int G=q.groups();q.sums.assign((size_t)m*G,0);
+    for(int r=0;r<m;r++){
+        float amax=0.f;
+        for(int c=0;c<k;c++)amax=fmaxf(amax,fabsf(float(x[(size_t)r*k+c])));
+        float sraw=fmaxf(0x1p-24f,amax/127.f);
+        half sh=half(sraw);
+        q.scale[r]=float(sh);
+        for(int c=0;c<k;c++){
+            float v=float(x[(size_t)r*k+c]);
+            int z=(int)nearbyintf(v/sraw);
+            z=max(-127,min(127,z));
+            q.a[(size_t)r*k+c]=(int8_t)z;
+        }
+        for(int g=0;g<G;g++){
+            int lo=max(0,g*256-phase),hi=min(k,g*256-phase+256);
+            int sum=0;for(int c=lo;c<hi;c++)sum+=q.a[(size_t)r*k+c];
+            q.sums[(size_t)r*G+g]=sum;
+        }
+    }
+    return q;
+}
+void cpu_a8_ref(const CpuPack& w,const CpuA8& q,vector<double>& val,vector<double>& ab){
+    const int m=q.m,n=w.l.n,k=q.k,G=w.l.groups();
+    val.assign((size_t)m*n,0);ab.assign((size_t)m*n,0);
+    for(int r=0;r<m;r++){
+        const int8_t* ar=q.a.data()+(size_t)r*k;
+        const double sc=double(q.scale[r]);
+        for(int j=0;j<n;j++){
+            double v=0,a=0;
+            for(int g=0;g<G;g++){
+                int lo=max(0,g*256-w.l.phase),hi=min(k,g*256-w.l.phase+256);
+                int dot=0;
+                for(int c=lo;c<hi;c++)dot+=w.nib(j,c)*int(ar[c]);
+                const Params& p=w.params(j,g);
+                double px=hbits2f(p.scale),py=hbits2f(p.offset);
+                double part=px*(double(dot)+py*double(q.sums[(size_t)r*G+g]));
+                v+=part;a+=fabs(part);
+            }
+            val[(size_t)r*n+j]=v*sc;ab[(size_t)r*n+j]=a*fabs(sc);
+        }
+    }
+}
+double cpu_a8_one(const CpuPack& w,const CpuA8& q,int r,int j,double& ab){
+    const int k=q.k,G=w.l.groups();
+    const int8_t* ar=q.a.data()+(size_t)r*k;
+    double v=0,a=0;
+    for(int g=0;g<G;g++){
+        int lo=max(0,g*256-w.l.phase),hi=min(k,g*256-w.l.phase+256);
+        int dot=0;
+        for(int c=lo;c<hi;c++)dot+=w.nib(j,c)*int(ar[c]);
+        const Params& p=w.params(j,g);
+        double px=hbits2f(p.scale),py=hbits2f(p.offset);
+        double part=px*(double(dot)+py*double(q.sums[(size_t)r*G+g]));
+        v+=part;a+=fabs(part);
+    }
+    ab=a*fabs(double(q.scale[r]));
+    return v*double(q.scale[r]);
+}
+vector<bf> cpu_bf16_ref(const CpuPack& w,const vector<bf>& x,int m,int k){
+    vector<bf> out((size_t)m*w.l.n);
+    for(int r=0;r<m;r++){
+        const bf* xr=x.data()+(size_t)r*k;
+        for(int j=0;j<w.l.n;j++){
+            double s=0;
+            for(int c=0;c<k;c++)s+=double(float(xr[c]))*double(bfround(w.weight(j,c)));
+            out[(size_t)r*w.l.n+j]=bf(float(s));
+        }
+    }
+    return out;
+}
+void check_fp32(string tag,const vector<float>& got,const vector<double>& val,const vector<double>& ab){
+    require(got.size()==val.size(),tag+" size");
+    int bad=0;double mx=0,ratio=0;
+    for(size_t i=0;i<got.size();i++){
+        double e=fabs(double(got[i])-val[i]);
+        double bound=3e-5*ab[i]+3e-6;
+        if(!isfinite(got[i])||e>bound)bad++;
+        mx=fmax(mx,e);ratio=fmax(ratio,e/bound);
+    }
+    cout<<tag<<": n="<<got.size()<<" max_abs="<<mx<<" max_err/bound="<<ratio<<" outside="<<bad<<"\n";
+    require(bad==0,tag+" exceeds FP32 reference bound");
+}
+void check_bf16(string tag,const vector<bf>& got,const vector<bf>& ref,float atol=1e-5f){
+    require(got.size()==ref.size(),tag+" size");
+    int diff=0,bad=0;float mx=0;
+    for(size_t i=0;i<got.size();i++){
+        float a=float(got[i]),b=float(ref[i]),e=fabsf(a-b);
+        if(a!=b)diff++;
+        if(!isfinite(a)||e>atol+0.008f*fabsf(b))bad++;
+        mx=fmaxf(mx,e);
+    }
+    cout<<tag<<": n="<<got.size()<<" bf16_diff="<<diff<<" max_abs="<<mx<<" outside="<<bad<<"\n";
+    if(bad){
+        int shown=0;
+        for(size_t i=0;i<got.size()&&shown<6;i++){
+            float a=float(got[i]),b=float(ref[i]),e=fabsf(a-b);
+            if(!isfinite(a)||e>atol+0.008f*fabsf(b)){
+                cout<<"  outside["<<i<<"] got="<<a<<" ref="<<b<<" abs="<<e<<"\n";
+                shown++;
+            }
+        }
+    }
+    require(bad==0,tag+" exceeds BF16 reference tolerance");
+}
+inline float swish_ref(float g,float u,bool single){
+    g=bfround(g);
+    if(single)return bfround((g*(1.f/(1.f+expf(-g))))*bfround(u));
+    return bfround(bfround(g/(1.f+expf(-g)))*bfround(u));
+}
+struct Rng { uint32_t s; float next(){s=s*1664525u+1013904223u;return float(s>>8)*0x1p-23f*2.f-1.f;} };
+
+void model_checks(const Weights& target,const Weights& draft){
+    const string root=prefix+"0.";
+    Rng rng{0x9e3779b9u};
+    auto synth=[&](size_t n){vector<bf> v(n);for(auto&x:v)x=bf(rng.next());return v;};
+    // 1. GPU quantize contract + W4A8 down_proj [16 out rows x K=I]
+    {
+        Matrix mat=target.matrices().at(root+"mlp.down_proj");
+        Pack p(pack(mat,{0,16,0,I}));
+        vector<bf> x=synth(16*I);
+        Input a(x.data(),I,0);
+        CpuA8 q=cpu_quantize(x,16,I,0);
+        auto ga=a.a.read();auto gs=a.scale.read();auto gsu=a.sums.read();
+        int dq=0,ds=0,dsum=0;
+        for(size_t i=0;i<q.a.size();i++)dq+=ga[i]!=q.a[i];
+        for(int r=0;r<16;r++)ds+=float(gs[r])!=q.scale[r];
+        for(size_t i=0;i<q.sums.size();i++)dsum+=gsu[i]!=q.sums[i];
+        cout<<"[model] quantize A8 m=16 k="<<I<<": a_diff="<<dq<<" scale_diff="<<ds<<" sums_diff="<<dsum<<"\n";
+        require(!dq&&!ds&&!dsum,"GPU quantize deviates from CPU contract");
+        Gpu<float> y(16*16);
+        Job j;j.m=16;j.w[0]=p.view();j.a=a.data;j.out=y.p;invoke(j);
+        CpuPack cw(p);
+        vector<double> val,ab;cpu_a8_ref(cw,q,val,ab);
+        check_fp32("W4A8 down_proj [16,16] K=I phase=0",y.read(),val,ab);
+    }
+    // 2. W4A8 phase-128 K shard (down_proj columns 4992..9984)
+    {
+        Matrix mat=target.matrices().at(root+"mlp.down_proj");
+        constexpr int K=4992,P=4992%256;
+        Pack p(pack(mat,{0,16,4992,K}));
+        vector<bf> x=synth(16*K);
+        Input a(x.data(),K,P);
+        CpuA8 q=cpu_quantize(x,16,K,P);
+        auto ga=a.a.read();auto gsu=a.sums.read();
+        int dq=0,dsum=0;
+        for(size_t i=0;i<q.a.size();i++)dq+=ga[i]!=q.a[i];
+        for(size_t i=0;i<q.sums.size();i++)dsum+=gsu[i]!=q.sums[i];
+        require(!dq&&!dsum,"phase-128 GPU quantize deviates from CPU contract");
+        Gpu<float> y(16*16);
+        Job j;j.m=16;j.w[0]=p.view();j.a=a.data;j.out=y.p;invoke(j);
+        CpuPack cw(p);
+        vector<double> val,ab;cpu_a8_ref(cw,q,val,ab);
+        check_fp32("W4A8 down_proj [16,16] K=4992 phase=128",y.read(),val,ab);
+    }
+    // 3. W4A16 draft q_proj [16 out rows x K=H]
+    {
+        Matrix qm=draft.matrices().at("layers.0.self_attn.q_proj");
+        Pack p(pack(qm,{0,16,0,H}));
+        vector<bf> x=synth(16*H);
+        Gpu<bf> xd(x.size(),x.data()),y(16*16);
+        Job j;j.m=16;j.x=xd.p;j.w[0]=p.view();j.rounded=y.p;invoke(j);
+        CpuPack cw(p);
+        check_bf16("W4A16 draft q_proj [16,16] K=H",y.read(),cpu_bf16_ref(cw,x,16,H));
+    }
+    // 4. Dense BF16 conv projection [16,1664]
+    {
+        const Tensor& wt=draft.at("layers.0.attention_conv.kernel_projection.weight");
+        require(wt.bytes==size_t(1664)*H*sizeof(bf),"conv weight size");
+        vector<bf> x=synth(16*H);
+        Gpu<bf> wdev(wt.bytes/sizeof(bf),(const bf*)wt.data),xd(x.size(),x.data()),y(16*1664);
+        CUDA(conv_projection(xd.p,wdev.p,y.p));
+        vector<bf> ref(16*1664);
+        const bf* wp=(const bf*)wt.data;
+        for(int r=0;r<16;r++){
+            const bf* xr=x.data()+(size_t)r*H;
+            for(int j=0;j<1664;j++){
+                const bf* wr=wp+(size_t)j*H;
+                double s=0;
+                for(int c=0;c<H;c++)s+=double(float(xr[c]))*double(float(wr[c]));
+                ref[(size_t)r*1664+j]=bf(float(s));
+            }
+        }
+        check_bf16("conv_projection [16,1664] K=H",y.read(),ref,1e-4f);
+    }
+    // 5. SwiGLU gate+up slices, W4A8 and W4A16, both rounding contracts
+    {
+        Matrix gm=target.matrices().at(root+"mlp.gate_proj");
+        Matrix um=target.matrices().at(root+"mlp.up_proj");
+        Pack pg(pack(gm,{0,16,0,H})),pu(pack(um,{0,16,0,H}));
+        CpuPack cg(pg),cu(pu);
+        vector<bf> x=synth(16*H);
+        Input a(x.data(),H,0);
+        CpuA8 q=cpu_quantize(x,16,H,0);
+        vector<double> vg,ag,vu,au;
+        cpu_a8_ref(cg,q,vg,ag);cpu_a8_ref(cu,q,vu,au);
+        for(bool single:{false,true}){
+            Gpu<bf> y(16*16);
+            Job j;j.m=16;j.count=2;j.w[0]=pg.view();j.w[1]=pu.view();j.a=a.data;
+            j.swiglu=true;j.single_silu=single;j.rounded=y.p;invoke(j);
+            vector<bf> ref(16*16);
+            for(size_t i=0;i<ref.size();i++){
+                // cpu_a8_ref already applies the per-row activation scale.
+                float g32=float(vg[i]);
+                float u32=float(vu[i]);
+                ref[i]=bf(swish_ref(g32,u32,single));
+            }
+            check_bf16(string("SwiGLU W4A8 [16,16] ")+(single?"single":"legacy"),y.read(),ref);
+        }
+        Gpu<bf> xd(x.size(),x.data());
+        vector<bf> rg=cpu_bf16_ref(cg,x,16,H),ru=cpu_bf16_ref(cu,x,16,H);
+        for(bool single:{false,true}){
+            Gpu<bf> y(16*16);
+            Job j;j.m=16;j.count=2;j.w[0]=pg.view();j.w[1]=pu.view();j.x=xd.p;
+            j.swiglu=true;j.single_silu=single;j.rounded=y.p;invoke(j);
+            vector<bf> ref(16*16);
+            for(size_t i=0;i<ref.size();i++)
+                ref[i]=bf(swish_ref(float(rg[i]),float(ru[i]),single));
+            check_bf16(string("SwiGLU W4A16 [16,16] ")+(single?"single":"legacy"),y.read(),ref);
+        }
+    }
+    // 6. Fusions vs separate jobs (bitwise), draft QKV and MLP gate/up
+    {
+        vector<bf> x=synth(16*H);
+        Gpu<bf> xd(x.size(),x.data());
+        Matrix qm=draft.matrices().at("layers.0.self_attn.q_proj");
+        Matrix km=draft.matrices().at("layers.0.self_attn.k_proj");
+        Matrix vm=draft.matrices().at("layers.0.self_attn.v_proj");
+        Pack pq(pack(qm,{0,4096,0,H})),pk(pack(km,{0,1024,0,H})),pv(pack(vm,{0,1024,0,H}));
+        Gpu<bf> sq(16*4096),sk(16*1024),sv(16*1024),fq(16*4096),fk(16*1024),fv(16*1024);
+        auto single=[&](const Pack& p,Gpu<bf>& y){
+            Job j;j.m=16;j.x=xd.p;j.w[0]=p.view();j.rounded=y.p;invoke(j);
+        };
+        single(pq,sq);single(pk,sk);single(pv,sv);
+        Job j;j.m=16;j.x=xd.p;j.count=3;
+        j.w[0]=pq.view();j.w[1]=pk.view();j.w[2]=pv.view();
+        j.direct[0]=fq.p;j.direct[1]=fk.p;j.direct[2]=fv.p;invoke(j);
+        auto A=sq.read(),B=fq.read();require(A.size()==B.size()&&!memcmp(A.data(),B.data(),A.size()*2),"fused QKV q mismatch");
+        auto C=sk.read(),D=fk.read();require(C.size()==D.size()&&!memcmp(C.data(),D.data(),C.size()*2),"fused QKV k mismatch");
+        auto E=sv.read(),F=fv.read();require(E.size()==F.size()&&!memcmp(E.data(),F.data(),E.size()*2),"fused QKV v mismatch");
+        check_bf16("QKV fused q vs CPU",B,cpu_bf16_ref(CpuPack(pq),x,16,H));
+        check_bf16("QKV fused k vs CPU",D,cpu_bf16_ref(CpuPack(pk),x,16,H));
+        check_bf16("QKV fused v vs CPU",F,cpu_bf16_ref(CpuPack(pv),x,16,H));
+        cout<<"[model] fused QKV == separate (bitwise)\n";
+        Matrix gm=target.matrices().at(root+"mlp.gate_proj");
+        Matrix um=target.matrices().at(root+"mlp.up_proj");
+        Pack pg(pack(gm,{0,16,0,H})),pu(pack(um,{0,16,0,H}));
+        Gpu<bf> bg(16*16),bu(16*16),fy(16*16);
+        single(pg,bg);single(pu,bu);
+        draft_silu<<<1,256>>>(bg.p,bu.p);
+        Job s;s.m=16;s.count=2;s.w[0]=pg.view();s.w[1]=pu.view();s.x=xd.p;
+        s.swiglu=true;s.rounded=fy.p;invoke(s);
+        auto G=bg.read(),Hh=bu.read(),Jy=fy.read();
+        // draft_silu wrote the swish result into bg; compare fused gated output
+        require(!memcmp(G.data(),Jy.data(),G.size()*2),"fused MLP swiglu differs from separate+SwiGLU");
+        cout<<"[model] fused MLP swiglu == separate + SiLU (bitwise)\n";
+    }
+    // 7. Head: raw logits vs CPU at reported ids, draft16/greedy epilogues
+    {
+        Matrix lm=target.matrices().at("lm_head");
+        Pack plm(pack(lm,{0,V,0,H}));
+        CpuPack clm(plm);
+        vector<bf> x=synth(16*H);
+        Input a(x.data(),H,0);
+        CpuA8 q=cpu_quantize(x,16,H,0);
+        Gpu<float> full(16*V);
+        Job raw;raw.m=16;raw.w[0]=plm.view();raw.a=a.data;raw.out=full.p;invoke(raw);
+        auto fv=full.read();
+        Gpu<Hit> top16(16*16),top1(16);
+        Job d;d.m=16;d.w[0]=plm.view();d.a=a.data;d.head=Head::draft16;d.top=top16.p;invoke(d);
+        Job g;g.m=16;g.w[0]=plm.view();g.a=a.data;g.head=Head::greedy;g.top=top1.p;invoke(g);
+        auto h16=top16.read(),h1=top1.read();
+        // raw A8 logits at the selected ids against the CPU reference
+        int bad=0;double mx=0,ratio=0;
+        for(int r=0;r<16;r++)for(int k=0;k<16;k++){
+            int id=h16[r*16+k].id;
+            require(id>=0&&id<V,"head id range");
+            double ab=0;double ref=cpu_a8_one(clm,q,r,id,ab);
+            double got=double(fv[(size_t)r*V+id]);
+            double e=fabs(got-ref),bound=3e-5*ab+3e-6;
+            if(!isfinite(got)||e>bound)bad++;
+            mx=fmax(mx,e);ratio=fmax(ratio,e/bound);
+        }
+        cout<<"[model] lm_head raw A8 at top16 ids: max_abs="<<mx<<" max_err/bound="<<ratio<<" outside="<<bad<<"/256\n";
+        require(bad==0,"head raw logits exceed CPU bound");
+        // draft16 epilogue: ordered top16 of bf16-rounded logits
+        vector<int> idx(V);
+        for(int r=0;r<16;r++){
+            for(int c=0;c<V;c++)idx[c]=c;
+            auto sc=[&](int c){return float(bf(fv[(size_t)r*V+c]));};
+            partial_sort(idx.begin(),idx.begin()+16,idx.end(),[&](int x,int y){
+                float sx=sc(x),sy=sc(y);
+                return sx==sy?x<y:sx>sy;
+            });
+            for(int k=0;k<16;k++){
+                require(h16[r*16+k].id==idx[k],"draft16 id order row "+to_string(r)+" k="+to_string(k));
+                require(h16[r*16+k].score==sc(idx[k]),"draft16 score row "+to_string(r)+" k="+to_string(k));
+            }
+        }
+        cout<<"[model] draft16 head top16 ids/scores match bf16-rounded raw logits\n";
+        for(int r=0;r<16;r++){
+            float best=-INFINITY;int bid=INT_MAX;
+            for(int c=0;c<V;c++){
+                float v=float(bf(fv[(size_t)r*V+c]));
+                float y=20.f*tanhf((v*0.19611613513818404f)/20.f);
+                if(y>best||(y==best&&c<bid)){best=y;bid=c;}
+            }
+            require(h1[r].id==bid,"greedy id row "+to_string(r));
+            require(fabsf(h1[r].score-best)<=5e-6f,"greedy softcap row "+to_string(r));
+        }
+        cout<<"[model] greedy head argmax + softcap match\n";
+    }
+    cout<<"PASS Block B model-weight CPU-reference checks\n";
+}
+
 bool supported_arch(const cudaDeviceProp& prop){
 #ifdef __HIP_PLATFORM_AMD__
     return std::string(prop.gcnArchName).rfind("gfx110",0)==0 || std::string(prop.gcnArchName).rfind("gfx115",0)==0;
@@ -699,6 +1044,22 @@ int main(int argc,char **argv){
             fixtures=argv[2];norm_checks();return 0;
         }
 #endif
+        if(argc==3&&string(argv[2])=="--model"){
+            cout<<unitbuf;
+            if(!ifstream(string(argv[1])+"/packed-int4-assistant/model.safetensors").good()){
+                cout<<"SKIP: model weights not found under "<<argv[1]<<"\n";
+                return 77;
+            }
+            cudaDeviceProp prop{};
+            CUDA(cudaGetDeviceProperties(&prop,0));
+            require(supported_arch(prop),"requires sm_86 or gfx1100");
+            cout<<"device "<<prop.name<<" arch "<<arch_name(prop)<<" SM "<<prop.multiProcessorCount<<"\n";
+            Weights draft(string(argv[1])+"/packed-int4-assistant",true);
+            Weights target(string(argv[1])+"/packed-int4",false);
+            model_checks(target,draft);
+            CUDA(cudaDeviceSynchronize());
+            return 0;
+        }
         if(argc==2&&string(argv[1])=="--synthetic"){
             cout<<unitbuf;
             cudaDeviceProp prop{};
