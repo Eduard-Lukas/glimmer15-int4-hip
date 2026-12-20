@@ -579,6 +579,83 @@ __global__ void a8_quarters_kernel(Job job,Shape sh,float* partial,int split){
     }
 }
 
+
+// Prefill variant: each warp owns two 16-row token tiles for one 16-column
+// weight tile, so weight loads/unpack are shared across 32 tokens. Integer
+// WMMA accumulation and the per-group term order are unchanged per output.
+__global__ void a8_quarters32_kernel(Job job,Shape sh,float* partial,int split){
+    const int waves=blockDim.x>>5,tile=waves*16;
+    const int wave=threadIdx.x>>5,lane=threadIdx.x&31;
+    const int r16=lane&15,half=lane>>4;
+    const int row_base=blockIdx.x*32;
+    const int rows0=min(16,job.m-row_base);
+    const int rows1=min(16,max(0,job.m-(row_base+16)));
+    if(rows0<=0)return;
+    int wi=0,block_local=int(blockIdx.y)*tile,acc_blocks=0;
+    for(int i=0;i<job.count;i++){
+        int nb=(job.w[i].l.n+tile-1)/tile;
+        if(int(blockIdx.y)<acc_blocks+nb){wi=i;block_local=(int(blockIdx.y)-acc_blocks)*tile;break;}
+        acc_blocks+=nb;
+    }
+    const Weight& w0=job.w[wi];
+    const int local_row0=block_local+wave*16;
+    if(local_row0>=w0.l.n)return;
+    const int k=w0.l.k,G=w0.l.groups(),outw=sh.outw;
+    const int rr0=row_base+r16,rr1=row_base+16+r16;
+    const bool valid0=r16<rows0&&r16<16,valid1=r16<rows1&&r16<16;
+    const int8_t* arow0=valid0?job.a.a+(size_t)rr0*k:nullptr;
+    const int8_t* arow1=valid1?job.a.a+(size_t)rr1*k:nullptr;
+    const int z=int(blockIdx.z);
+    const int shard=k/split;
+    const int low=z*shard,high=low+shard;
+    int gb=low/256,ge=(high+255)/256;
+    if(gb>G)gb=G; if(ge>G)ge=G;
+    float acc0[8]={0,0,0,0,0,0,0,0};
+    float acc1[8]={0,0,0,0,0,0,0,0};
+    const int off_wi=sh.offset[wi];
+    for(int g=gb;g<ge;g++){
+        int lo=max(low,g*256-w0.l.phase);
+        int hi=min(high,min((g+1)*256-w0.l.phase,k));
+        if(lo>=hi)continue;
+        v8i_t ci0={0,0,0,0,0,0,0,0},ci1={0,0,0,0,0,0,0,0};
+        for(int kb=lo;kb<hi;kb+=32){
+            uint4 rg=load_a8_u4(w0,local_row0+r16,kb);
+            v4i_t alo=a8_half(rg,0),ahi=a8_half(rg,1);
+            v4i_t b00,b01,b10,b11;
+            load_a8_act_u4(arow0,kb,valid0,b00,b01);
+            load_a8_act_u4(arow1,kb,valid1,b10,b11);
+            ci0=wmma_i8(alo,b00,ci0);
+            ci1=wmma_i8(alo,b10,ci1);
+            ci0=wmma_i8(ahi,b01,ci0);
+            ci1=wmma_i8(ahi,b11,ci1);
+        }
+        int asum0=0,asum1=0;
+        if(valid0){
+            if(k>=9984&&g==19+(z/2)*39)asum0=job.half_sums[(size_t)rr0*4+z];
+            else asum0=job.a.sums[(size_t)rr0*G+g];
+        }
+        if(valid1){
+            if(k>=9984&&g==19+(z/2)*39)asum1=job.half_sums[(size_t)rr1*4+z];
+            else asum1=job.a.sums[(size_t)rr1*G+g];
+        }
+        #pragma unroll
+        for(int kk=0;kk<8;kk++){
+            int out_row=local_row0+2*kk+half;
+            if(out_row>=w0.l.n)continue;
+            float2 p0=param_at(w0,out_row,g);
+            if(valid0)acc0[kk]=__fadd_rn(acc0[kk],term(int(ci0[kk]),asum0,p0));
+            if(valid1)acc1[kk]=__fadd_rn(acc1[kk],term(int(ci1[kk]),asum1,p0));
+        }
+    }
+    #pragma unroll
+    for(int kk=0;kk<8;kk++){
+        int out_row=local_row0+2*kk+half;
+        if(out_row>=w0.l.n)continue;
+        if(valid0)partial[((size_t)z*job.m+rr0)*outw+off_wi+out_row]=acc0[kk];
+        if(valid1)partial[((size_t)z*job.m+rr1)*outw+off_wi+out_row]=acc1[kk];
+    }
+}
+
 // ---- A8 SwiGLU group-parallel reduction (gfx11) --------------------------
 // One CTA owns a 16-column swiglu tile (gate+up) and the full K reduction:
 // 16 warps (block512) process the K256 groups in parallel (each group = one
@@ -1085,8 +1162,8 @@ cudaError_t launch(const Job& request,void* scratch,size_t bytes,cudaStream_t s)
     if(plan.quarters){
         const int qwaves=2,qtile=qwaves*16;
         int qbw=0;for(int i=0;i<j.count;++i)qbw+=(j.w[i].l.n+qtile-1)/qtile;
-        dim3 grid((m+15)/16,qbw,j.split);
-        a8_quarters_kernel<<<grid,32*qwaves,0,s>>>(j,sh,part,j.split);
+        if(m>16){ dim3 grid((m+31)/32,qbw,j.split); a8_quarters32_kernel<<<grid,32*qwaves,0,s>>>(j,sh,part,j.split); }
+        else { dim3 grid((m+15)/16,qbw,j.split); a8_quarters_kernel<<<grid,32*qwaves,0,s>>>(j,sh,part,j.split); }
     }else if(j.a.a){
         const int G=j.w[0].l.groups();
         const size_t shmem=(size_t)G*2*256*sizeof(float);
