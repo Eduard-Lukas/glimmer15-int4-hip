@@ -276,15 +276,15 @@ __global__ void a8_seg_kernel(Job job,Shape sh,float* partial,int segments,bool 
     const int waves=blockDim.x>>5,tile=waves*16;
     const int wave=threadIdx.x>>5,lane=threadIdx.x&31;
     const int r16=lane&15,half=lane>>4;
-    const int row_base=blockIdx.y*16;
+    const int row_base=blockIdx.x*16;
     const int rows=min(16,job.m-row_base);
     if(rows<=0)return;
-    int wi=0,block_local=blockIdx.x*tile;
+    int wi=0,block_local=blockIdx.y*tile;
     if(!SWI){
         int acc=0;
         for(int i=0;i<job.count;++i){
             int nb=(job.w[i].l.n+tile-1)/tile;
-            if(int(blockIdx.x)<acc+nb){wi=i;block_local=(int(blockIdx.x)-acc)*tile;break;}
+            if(int(blockIdx.y)<acc+nb){wi=i;block_local=(int(blockIdx.y)-acc)*tile;break;}
             acc+=nb;
         }
     }
@@ -521,13 +521,13 @@ __global__ void a8_quarters_kernel(Job job,Shape sh,float* partial,int split){
     const int waves=blockDim.x>>5,tile=waves*16;
     const int wave=threadIdx.x>>5,lane=threadIdx.x&31;
     const int r16=lane&15,half=lane>>4;
-    const int row_base=blockIdx.y*16;
+    const int row_base=blockIdx.x*16;
     const int rows=min(16,job.m-row_base);
     if(rows<=0)return;
-    int wi=0,block_local=int(blockIdx.x)*tile,acc_blocks=0;
+    int wi=0,block_local=int(blockIdx.y)*tile,acc_blocks=0;
     for(int i=0;i<job.count;i++){
         int nb=(job.w[i].l.n+tile-1)/tile;
-        if(int(blockIdx.x)<acc_blocks+nb){wi=i;block_local=(int(blockIdx.x)-acc_blocks)*tile;break;}
+        if(int(blockIdx.y)<acc_blocks+nb){wi=i;block_local=(int(blockIdx.y)-acc_blocks)*tile;break;}
         acc_blocks+=nb;
     }
     const Weight& w0=job.w[wi];
@@ -592,10 +592,10 @@ __global__ __launch_bounds__(512) void a8_gswi_kernel(Job job,Shape sh,int G,flo
     extern __shared__ float terms[];
     const int warp=threadIdx.x>>5,lane=threadIdx.x&31;
     const int tok_off=lane&15,half=lane>>4;
-    const int row_base=blockIdx.y*16;
+    const int row_base=blockIdx.x*16;
     const int rows=min(16,job.m-row_base);
     if(rows<=0)return;
-    const int local_col0=blockIdx.x*16;
+    const int local_col0=blockIdx.y*16;
     const Weight& w0=job.w[0];const Weight& w1=job.w[1];
     const int k=w0.l.k;
     const int tok=tok_off;
@@ -1086,18 +1086,18 @@ cudaError_t launch(const Job& request,void* scratch,size_t bytes,cudaStream_t s)
     if(plan.quarters){
         const int qwaves=2,qtile=qwaves*16;
         int qbw=0;for(int i=0;i<j.count;++i)qbw+=(j.w[i].l.n+qtile-1)/qtile;
-        dim3 grid(qbw,(m+15)/16,j.split);
+        dim3 grid((m+15)/16,qbw,j.split);
         a8_quarters_kernel<<<grid,32*qwaves,0,s>>>(j,sh,part,j.split);
     }else if(j.a.a){
         const int G=j.w[0].l.groups();
         const size_t shmem=(size_t)G*2*256*sizeof(float);
-        const bool gswi=j.swiglu&&j.count==2&&j.split==1&&!j.quarters&&plan.segments==1
+        const bool gswi=j.m<=16&&j.swiglu&&j.count==2&&j.split==1&&!j.quarters&&plan.segments==1
                         &&!plan.group&&G<=30&&shmem<=60*1024;
         if(gswi){
             static const bool attr=[](){cudaFuncSetAttribute(a8_gswi_kernel,
                 cudaFuncAttributeMaxDynamicSharedMemorySize,60*1024);return true;}();
             (void)attr;
-            dim3 grid((j.w[0].l.n+15)/16,(m+15)/16,1);
+            dim3 grid((m+15)/16,(j.w[0].l.n+15)/16,1);
             a8_gswi_kernel<<<grid,512,shmem,s>>>(j,sh,G,part);
             auto ge=hipGetLastError();
             if(ge!=hipSuccess)return ge;
@@ -1106,7 +1106,7 @@ cudaError_t launch(const Job& request,void* scratch,size_t bytes,cudaStream_t s)
             int sbw=0;
             if(j.swiglu)sbw=(j.w[0].l.n+stile-1)/stile;
             else for(int i=0;i<j.count;++i)sbw+=(j.w[i].l.n+stile-1)/stile;
-            dim3 grid(sbw,(m+15)/16,plan.segments);
+            dim3 grid((m+15)/16,sbw,plan.segments);
             if(j.swiglu)a8_seg_kernel<true><<<grid,32*swaves,0,s>>>(j,sh,part,plan.segments,plan.group);
             else a8_seg_kernel<false><<<grid,32*swaves,0,s>>>(j,sh,part,plan.segments,plan.group);
         }
@@ -1119,7 +1119,7 @@ cudaError_t launch(const Job& request,void* scratch,size_t bytes,cudaStream_t s)
     if(e!=hipSuccess)return e;
     // combine / epilogue
     const bool head=(j.head!=Head::none);
-    const bool gswi_done=j.a.a&&j.swiglu&&j.count==2&&j.split==1&&!j.quarters&&plan.segments==1
+    const bool gswi_done=j.m<=16&&j.a.a&&j.swiglu&&j.count==2&&j.split==1&&!j.quarters&&plan.segments==1
                         &&!plan.group&&j.w[0].l.groups()<=30&&((size_t)j.w[0].l.groups()*2*256*sizeof(float)<=60*1024);
     if(gswi_done)return hipGetLastError();
     size_t total=(size_t)m*outw;
