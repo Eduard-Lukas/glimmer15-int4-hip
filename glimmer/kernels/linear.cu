@@ -123,17 +123,16 @@ __device__ __forceinline__ uint4 load_a8_u4(const Weight& w,int row,int kb){
     return *reinterpret_cast<const uint4*>(w.codes+base);
 }
 __device__ __forceinline__ v4i_t a8_half(uint4 v,int hi){
-    auto pack4=[](unsigned two)->unsigned{
-        unsigned lo=two&0xffu,hi2=(two>>8)&0xffu;
-        return (lo&15u)|((lo>>4)<<8)|((hi2&15u)<<16)|((hi2>>4)<<24);
+    // Expand nibble pairs into bytes with the native v_perm_b32. The
+    // selector picks {even,odd} bytes from the two masked words:
+    // (e,o) -> [e0,o0,e1,o1] for the low 16 bits and [e2,o2,e3,o3] high.
+    const int sel=hi?0x03070206:0x01050004;
+    auto one=[](unsigned x,int s)->unsigned{
+        const unsigned e=x&0x0f0f0f0fu;
+        const unsigned o=(x>>4)&0x0f0f0f0fu;
+        return (unsigned)__builtin_amdgcn_perm((int)e,(int)o,s);
     };
-    unsigned w0,w1,w2,w3;
-    if(!hi){
-        w0=pack4(v.x&0xffffu);w1=pack4(v.y&0xffffu);w2=pack4(v.z&0xffffu);w3=pack4(v.w&0xffffu);
-    }else{
-        w0=pack4(v.x>>16);w1=pack4(v.y>>16);w2=pack4(v.z>>16);w3=pack4(v.w>>16);
-    }
-    return v4i_t{(int)w0,(int)w1,(int)w2,(int)w3};
+    return v4i_t{(int)one(v.x,sel),(int)one(v.y,sel),(int)one(v.z,sel),(int)one(v.w,sel)};
 }
 __device__ __forceinline__ void load_a8_act_u4(const int8_t* arow,int kb,bool valid,v4i_t& b0,v4i_t& b1){
     b0[0]=b0[1]=b0[2]=b0[3]=0;b1[0]=b1[1]=b1[2]=b1[3]=0;
