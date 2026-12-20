@@ -47,7 +47,8 @@ __global__ __launch_bounds__(256) void wmma_decode_attn(Cache c,int m,const __nv
     const int end=bad?start:min(start+256,pos+mleft);
     __shared__ float ps[16][16];
     __shared__ float as[16], pk[16], ms[16];
-    __shared__ alignas(16) __nv_bfloat16 qs[16][136], ks[16][136], vs[16][136];
+    __shared__ alignas(16) __nv_bfloat16 qs[16][136], ks[16][136];
+    __shared__ float vs[16][136];
 
     float y[2][4];
     #pragma unroll
@@ -100,7 +101,8 @@ __global__ __launch_bounds__(256) void wmma_decode_attn(Cache c,int m,const __nv
                 }
             }
             *reinterpret_cast<uint4*>(&ks[lrow][lchunk*8])=kc.u;
-            *reinterpret_cast<uint4*>(&vs[lrow][lchunk*8])=vc.u;
+            #pragma unroll
+            for(int j=0;j<8;j++) vs[lrow][lchunk*8+j]=float(vc.b[j]);
         }
         __syncthreads();
         if(warp==0){
@@ -154,7 +156,7 @@ __global__ __launch_bounds__(256) void wmma_decode_attn(Cache c,int m,const __nv
             const int at=key_base+k;
             float v[4];
             #pragma unroll
-            for(int j=0;j<4;j++)v[j]=float(vs[k][lane+32*j]);
+            for(int j=0;j<4;j++)v[j]=vs[k][lane+32*j];
             const float w0=ps[rb][k],w1=ps[rb+1][k];
             #pragma unroll
             for(int j=0;j<4;j++){
