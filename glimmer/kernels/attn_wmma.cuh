@@ -32,6 +32,7 @@ __device__ __forceinline__ wa_f32x8 wa_wmma(wa_bf16x16 a,wa_bf16x16 b,wa_f32x8 c
 #define GLIMMER_WMMA_ATTN 0
 #endif
 
+template<bool Global>
 __global__ __launch_bounds__(256) void wmma_decode_attn(Cache c,int m,const __nv_bfloat16* q,Partial* p){
 #if GLIMMER_WMMA_ATTN
     const int warp=threadIdx.x>>5,lane=threadIdx.x&31,lane_lo=lane&15,lane_hi=lane>>4;
@@ -40,8 +41,10 @@ __global__ __launch_bounds__(256) void wmma_decode_attn(Cache c,int m,const __nv
     const int mleft=m-ztile*16;
     if(mleft<=0)return;
     const int pos=*c.pos+ztile*16;
-    const int start=(max(0,pos-2047)/256)*256+int(blockIdx.x)*256;
-    const int end=(c.error&&*c.error)?start:min(start+256,pos+16);
+    const bool bad=c.error&&*c.error;
+    const int start=Global?int(blockIdx.x)*256
+                        :(max(0,pos-2047)/256)*256+int(blockIdx.x)*256;
+    const int end=bad?start:min(start+256,pos+mleft);
     __shared__ float ps[16][16];
     __shared__ float as[16], pk[16], ms[16];
     __shared__ alignas(16) __nv_bfloat16 qs[16][136], ks[16][136], vs[16][136];
@@ -76,16 +79,28 @@ __global__ __launch_bounds__(256) void wmma_decode_attn(Cache c,int m,const __nv
 
     for(int key_base=start;key_base<end;key_base+=16){
         {
-            uint4 z={0,0,0,0};
-            uint4 kv=z,vv=z;
+            union Chunk { uint4 u; __nv_bfloat16 b[8]; };
+            Chunk kc,vc; kc.u={0,0,0,0}; vc.u={0,0,0,0};
             const int at=key_base+lrow;
             if(at<end){
                 const int slot=c.index(at,kvhead);
-                kv=*reinterpret_cast<const uint4*>((const __nv_bfloat16*)c.k+(size_t)slot*128+lchunk*8);
-                vv=*reinterpret_cast<const uint4*>((const __nv_bfloat16*)c.v+(size_t)slot*128+lchunk*8);
+                if constexpr(Global){
+                    const KV32* bk=((const KV32*)c.k)+(size_t)slot*4;
+                    const KV32* bv=((const KV32*)c.v)+(size_t)slot*4;
+                    #pragma unroll
+                    for(int j=0;j<8;j++){
+                        const int d=lchunk*8+j;
+                        kc.b[j]=bk[d>>5].get(d&31);
+                        vc.b[j]=bv[d>>5].get(d&31);
+                    }
+                }else{
+                    const size_t off=(size_t)slot*128+lchunk*8;
+                    kc.u=*reinterpret_cast<const uint4*>((const __nv_bfloat16*)c.k+off);
+                    vc.u=*reinterpret_cast<const uint4*>((const __nv_bfloat16*)c.v+off);
+                }
             }
-            *reinterpret_cast<uint4*>(&ks[lrow][lchunk*8])=kv;
-            *reinterpret_cast<uint4*>(&vs[lrow][lchunk*8])=vv;
+            *reinterpret_cast<uint4*>(&ks[lrow][lchunk*8])=kc.u;
+            *reinterpret_cast<uint4*>(&vs[lrow][lchunk*8])=vc.u;
         }
         __syncthreads();
         if(warp==0){
@@ -103,7 +118,8 @@ __global__ __launch_bounds__(256) void wmma_decode_attn(Cache c,int m,const __nv
                 const int r=2*i+lane_hi;
                 float s=acc[i]*0.08838834764831845f;
                 const int rowpos=pos+r;
-                const bool ok=(r<mleft)&&(kcol<end)&&(kcol<=rowpos)&&(rowpos-kcol<2048);
+                bool ok=(r<mleft)&&(kcol<end)&&(kcol<=rowpos);
+                if constexpr(!Global)ok=ok&&(rowpos-kcol<2048);
                 if(!ok)s=-CUDART_INF_F;
                 float mx=s;
                 #pragma unroll
