@@ -580,6 +580,79 @@ __global__ void a8_quarters_kernel(Job job,Shape sh,float* partial,int split){
     }
 }
 
+// ---- A8 SwiGLU group-parallel reduction (gfx11) --------------------------
+// One CTA owns a 16-column swiglu tile (gate+up) and the full K reduction:
+// 16 warps (block512) process the K256 groups in parallel (each group = one
+// WMMA tile), write per-group FP32 terms to shared in group order, then the
+// first 256 threads reduce the ordered terms, apply scale/swish and store.
+// No partial planes or separate combine launch. The up term is stored as its
+// unrounded inner sum and recombined with __fmaf_rn in the reducer: this
+// reproduces the baseline's contracted __fadd_rn(accb, term(...)) bitwise.
+__global__ __launch_bounds__(512) void a8_gswi_kernel(Job job,Shape sh,int G,float* partial){
+    extern __shared__ float terms[];
+    const int warp=threadIdx.x>>5,lane=threadIdx.x&31;
+    const int tok_off=lane&15,half=lane>>4;
+    const int row_base=blockIdx.y*16;
+    const int rows=min(16,job.m-row_base);
+    if(rows<=0)return;
+    const int local_col0=blockIdx.x*16;
+    const Weight& w0=job.w[0];const Weight& w1=job.w[1];
+    const int k=w0.l.k;
+    const int tok=tok_off;
+    const bool valid=tok<rows;
+    const int8_t* arow=valid?job.a.a+(size_t)(row_base+tok)*k:nullptr;
+    for(int g=warp;g<G;g+=16){
+        int lo=g*256-w0.l.phase,hi=lo+256;
+        if(lo<0)lo=0;
+        if(hi>k)hi=k;
+        v8i_t ci={0,0,0,0,0,0,0,0},cib={0,0,0,0,0,0,0,0};
+        for(int kb=lo;kb<hi;kb+=32){
+            v4i_t b0,b1;
+            load_a8_act_u4(arow,kb,valid,b0,b1);
+            uint4 rg=load_a8_u4(w0,local_col0+tok_off,kb);
+            uint4 ru=load_a8_u4(w1,local_col0+tok_off,kb);
+            v4i_t a=a8_half(rg,0),c=a8_half(ru,0);
+            ci=wmma_i8(a,b0,ci);
+            cib=wmma_i8(c,b0,cib);
+            a=a8_half(rg,1);c=a8_half(ru,1);
+            ci=wmma_i8(a,b1,ci);
+            cib=wmma_i8(c,b1,cib);
+        }
+        const int asum=valid?job.a.sums[(size_t)(row_base+tok)*G+g]:0;
+        #pragma unroll
+        for(int kk=0;kk<8;kk++){
+            const int wrow=2*kk+half;
+            const int outrow=local_col0+wrow;
+            float fg=0.f,inner=0.f;
+            if(valid&&outrow<w0.l.n){
+                fg=term(int(ci[kk]),asum,param_at(w0,outrow,g));
+                float2 p1=param_at(w1,outrow,g);
+                inner=__fadd_rn(float(int(cib[kk])),__fmul_rn(p1.y,float(asum)));
+            }
+            terms[((size_t)g*2+0)*256+wrow*16+tok_off]=fg;
+            terms[((size_t)g*2+1)*256+wrow*16+tok_off]=inner;
+        }
+    }
+    __syncthreads();
+    if(threadIdx.x>=256)return;
+    const int wrow=int(threadIdx.x)>>4,otok=int(threadIdx.x)&15;
+    if(otok>=rows)return;
+    const int col=local_col0+wrow;
+    if(col>=w0.l.n)return;
+    float fg=0.f,fu=0.f;
+    for(int g=0;g<G;g++){
+        fg=__fadd_rn(fg,terms[((size_t)g*2+0)*256+threadIdx.x]);
+        const float2 p1=param_at(w1,col,g);
+        fu=__fmaf_rn(p1.x,terms[((size_t)g*2+1)*256+threadIdx.x],fu);
+    }
+    const int row=row_base+otok;
+    const float sc=float(job.a.scale[row]);
+    fg=__fmul_rn(fg,sc);
+    fu=__fmul_rn(fu,sc);
+    const float v=swish(fg,fu,job.single_silu);
+    store_value(job,sh,row,col,v);
+}
+
 // ---- combine: ordered reduction, scale, swish, head logits, store -------
 template<bool I,bool QUARTERS>
 __global__ void combine_kernel(Job job,Shape sh,float* p,int terms,bool head){
@@ -944,13 +1017,27 @@ cudaError_t launch(const Job& request,void* scratch,size_t bytes,cudaStream_t s)
         dim3 grid(qbw,(m+15)/16,j.split);
         a8_quarters_kernel<<<grid,32*qwaves,0,s>>>(j,sh,part,j.split);
     }else if(j.a.a){
-        const int swaves=j.swiglu?4:2,stile=swaves*16;
-        int sbw=0;
-        if(j.swiglu)sbw=(j.w[0].l.n+stile-1)/stile;
-        else for(int i=0;i<j.count;++i)sbw+=(j.w[i].l.n+stile-1)/stile;
-        dim3 grid(sbw,(m+15)/16,plan.segments);
-        if(j.swiglu)a8_seg_kernel<true><<<grid,32*swaves,0,s>>>(j,sh,part,plan.segments,plan.group);
-        else a8_seg_kernel<false><<<grid,32*swaves,0,s>>>(j,sh,part,plan.segments,plan.group);
+        const int G=j.w[0].l.groups();
+        const size_t shmem=(size_t)G*2*256*sizeof(float);
+        const bool gswi=j.swiglu&&j.count==2&&j.split==1&&!j.quarters&&plan.segments==1
+                        &&!plan.group&&G<=30&&shmem<=60*1024;
+        if(gswi){
+            static const bool attr=[](){cudaFuncSetAttribute(a8_gswi_kernel,
+                cudaFuncAttributeMaxDynamicSharedMemorySize,60*1024);return true;}();
+            (void)attr;
+            dim3 grid((j.w[0].l.n+15)/16,(m+15)/16,1);
+            a8_gswi_kernel<<<grid,512,shmem,s>>>(j,sh,G,part);
+            auto ge=hipGetLastError();
+            if(ge!=hipSuccess)return ge;
+        }else{
+            const int swaves=j.swiglu?4:2,stile=swaves*16;
+            int sbw=0;
+            if(j.swiglu)sbw=(j.w[0].l.n+stile-1)/stile;
+            else for(int i=0;i<j.count;++i)sbw+=(j.w[i].l.n+stile-1)/stile;
+            dim3 grid(sbw,(m+15)/16,plan.segments);
+            if(j.swiglu)a8_seg_kernel<true><<<grid,32*swaves,0,s>>>(j,sh,part,plan.segments,plan.group);
+            else a8_seg_kernel<false><<<grid,32*swaves,0,s>>>(j,sh,part,plan.segments,plan.group);
+        }
     }else{
         dim3 grid(nblocks_w,(m+15)/16,plan.segments);
         if(j.swiglu)bf16_seg_kernel<true><<<grid,128,0,s>>>(j,sh,part,plan.segments);
@@ -960,6 +1047,9 @@ cudaError_t launch(const Job& request,void* scratch,size_t bytes,cudaStream_t s)
     if(e!=hipSuccess)return e;
     // combine / epilogue
     const bool head=(j.head!=Head::none);
+    const bool gswi_done=j.a.a&&j.swiglu&&j.count==2&&j.split==1&&!j.quarters&&plan.segments==1
+                        &&!plan.group&&j.w[0].l.groups()<=30&&((size_t)j.w[0].l.groups()*2*256*sizeof(float)<=60*1024);
+    if(gswi_done)return hipGetLastError();
     size_t total=(size_t)m*outw;
     unsigned cblocks=(unsigned)((total+255)/256);
     if(cblocks>4096)cblocks=4096;
