@@ -696,6 +696,76 @@ __global__ void combine_kernel(Job job,Shape sh,float* p,int terms,bool head){
 }
 
 // ---- head top-k selection ------------------------------------------------
+// Multi-block greedy argmax (wave32, RDNA-safe): up to 128 shards per row,
+// last-arriving block reduces the shard winners with smaller-index ties.
+struct ArgMaxRow {
+    unsigned counter;
+    unsigned pad[3];
+    float v[128];
+    int i[128];
+};
+__device__ __forceinline__ void arg_take(float ov,int oi,float& bv,int& bi){
+    if(ov>bv||(ov==bv&&oi<bi)){bv=ov;bi=oi;}
+}
+__device__ __forceinline__ void arg_block_reduce(float& bv,int& bi,int none){
+    __shared__ float sv[32];
+    __shared__ int si[32];
+    #pragma unroll
+    for(int off=16;off>0;off>>=1){
+        const float ov=__shfl_down_sync(0xffffffffu,bv,off);
+        const int oi=__shfl_down_sync(0xffffffffu,bi,off);
+        arg_take(ov,oi,bv,bi);
+    }
+    const int warp=int(threadIdx.x>>5),lane=int(threadIdx.x&31);
+    if(lane==0){sv[warp]=bv;si[warp]=bi;}
+    __syncthreads();
+    if(warp==0){
+        const int nw=int(blockDim.x>>5);
+        bv=lane<nw?sv[lane]:__int_as_float(0xff800000);
+        bi=lane<nw?si[lane]:none;
+        #pragma unroll
+        for(int off=16;off>0;off>>=1){
+            const float ov=__shfl_down_sync(0xffffffffu,bv,off);
+            const int oi=__shfl_down_sync(0xffffffffu,bi,off);
+            arg_take(ov,oi,bv,bi);
+        }
+    }
+}
+__global__ void argmax_rows_kernel(const float* logits,int n,int per_block,
+                                   ArgMaxRow* rows,Hit* top,int base_id,int m){
+    const int row=int(blockIdx.y),b=int(blockIdx.x),nb=int(gridDim.x);
+    if(row>=m)return;
+    const int tid=int(threadIdx.x);
+    float bv=-CUDART_INF_F;int bi=n;
+    if(b<nb){
+        const float* rowp=logits+(size_t)row*n;
+        const int lo=b*per_block,hi=min(n,lo+per_block);
+        for(int c=lo+tid;c<hi;c+=int(blockDim.x)){
+            const float sc=rowp[c];
+            if(sc>bv||(sc==bv&&c<bi)){bv=sc;bi=c;}
+        }
+    }
+    arg_block_reduce(bv,bi,n);
+    __shared__ bool last;
+    if(tid==0){
+        rows[row].v[b]=bv;rows[row].i[b]=bi;
+        __threadfence();
+        last=(atomicAdd(&rows[row].counter,1u)==(unsigned)(nb-1));
+    }
+    __syncthreads();
+    if(!last)return;
+    __threadfence();
+    bv=-CUDART_INF_F;bi=n;
+    if(tid<nb){
+        bv=((volatile const float*)rows[row].v)[tid];
+        bi=((volatile const int*)rows[row].i)[tid];
+    }
+    arg_block_reduce(bv,bi,n);
+    if(tid==0){
+        top[row]=Hit{bv,base_id+(bi<n?bi:0)};
+        rows[row].counter=0;
+    }
+}
 __global__ void select_top_kernel(Job job,const float* logits){
     const int row=blockIdx.x;
     if(row>=job.m||!job.top)return;
@@ -969,7 +1039,9 @@ size_t workspace(const Job& j){
     size_t total=(size_t)j.m*sh.outw;
     size_t planes=p.quarters?size_t(p.terms):
                 size_t(p.terms)*(j.swiglu?2:1);
-    return total*planes*sizeof(float);
+    size_t bytes=total*planes*sizeof(float);
+    if(j.head==Head::greedy)bytes=((bytes+15)&~size_t(15))+(size_t)j.m*sizeof(ArgMaxRow);
+    return bytes;
 }
 
 cudaError_t launch(const Job& request,void* scratch,size_t bytes,cudaStream_t s){
@@ -1058,7 +1130,19 @@ cudaError_t launch(const Job& request,void* scratch,size_t bytes,cudaStream_t s)
         else combine_kernel<false,false><<<cblocks,256,0,s>>>(j,sh,part,1,true);
         e=hipGetLastError();
         if(e!=hipSuccess)return e;
-        select_top_kernel<<<m,256,0,s>>>(j,part);
+        if(j.head==Head::greedy){
+            const size_t logbytes=((total*sizeof(float))+15)&~size_t(15);
+            ArgMaxRow* rows=reinterpret_cast<ArgMaxRow*>(reinterpret_cast<char*>(part)+logbytes);
+            const int n=j.w[0].l.n;
+            const int nb=min(128,max(1,(n+4095)/4096));
+            const int per_block=(n+nb-1)/nb;
+            auto me=hipMemsetAsync(rows,0,(size_t)m*sizeof(ArgMaxRow),s);
+            if(me!=hipSuccess)return me;
+            dim3 grid((unsigned)nb,(unsigned)m,1);
+            argmax_rows_kernel<<<grid,256,0,s>>>(j.out?j.out:part,n,per_block,rows,j.top,j.base_id,m);
+        }else{
+            select_top_kernel<<<m,256,0,s>>>(j,part);
+        }
     }else if(plan.quarters){
         combine_kernel<true,true><<<cblocks,256,0,s>>>(j,sh,part,plan.terms,false);
     }else if(j.a.a){
