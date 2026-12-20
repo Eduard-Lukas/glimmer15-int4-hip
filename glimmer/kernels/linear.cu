@@ -115,6 +115,35 @@ __device__ __forceinline__ void load_a8_frag(const Weight& w,int row,int kb,v4i_
     (void)w;(void)row;(void)kb;a0[0]=a0[1]=a0[2]=a0[3]=0;a1[0]=a1[1]=a1[2]=a1[3]=0;
 #endif
 }
+__device__ __forceinline__ uint4 load_a8_u4(const Weight& w,int row,int kb){
+    if(row>=w.l.n)return make_uint4(0,0,0,0);
+    const int k=w.l.k;
+    size_t tile=(size_t)(row>>3)*(k/32)+(kb>>5);
+    size_t base=tile*128+(row&7)*16;
+    return *reinterpret_cast<const uint4*>(w.codes+base);
+}
+__device__ __forceinline__ v4i_t a8_half(uint4 v,int hi){
+    auto pack4=[](unsigned two)->unsigned{
+        unsigned lo=two&0xffu,hi2=(two>>8)&0xffu;
+        return (lo&15u)|((lo>>4)<<8)|((hi2&15u)<<16)|((hi2>>4)<<24);
+    };
+    unsigned w0,w1,w2,w3;
+    if(!hi){
+        w0=pack4(v.x&0xffffu);w1=pack4(v.y&0xffffu);w2=pack4(v.z&0xffffu);w3=pack4(v.w&0xffffu);
+    }else{
+        w0=pack4(v.x>>16);w1=pack4(v.y>>16);w2=pack4(v.z>>16);w3=pack4(v.w>>16);
+    }
+    return v4i_t{(int)w0,(int)w1,(int)w2,(int)w3};
+}
+__device__ __forceinline__ void load_a8_act_u4(const int8_t* arow,int kb,bool valid,v4i_t& b0,v4i_t& b1){
+    b0[0]=b0[1]=b0[2]=b0[3]=0;b1[0]=b1[1]=b1[2]=b1[3]=0;
+    if(valid){
+        const uint4* up=reinterpret_cast<const uint4*>(arow+kb);
+        uint4 q0=up[0],q1=up[1];
+        b0[0]=(int)q0.x;b0[1]=(int)q0.y;b0[2]=(int)q0.z;b0[3]=(int)q0.w;
+        b1[0]=(int)q1.x;b1[1]=(int)q1.y;b1[2]=(int)q1.z;b1[3]=(int)q1.w;
+    }
+}
 using bf16x16_t=__bf16 __attribute__((ext_vector_type(16)));
 using f32x8_t=float __attribute__((ext_vector_type(8)));
 #if defined(__gfx1100__) || defined(__gfx1101__) || defined(__gfx1102__) || defined(__gfx1103__) || defined(__gfx1150__) || defined(__gfx1151__)
@@ -134,6 +163,37 @@ __device__ __forceinline__ void load_bf16_frag_x(const bf* x,int row,int k,int k
         #pragma unroll
         for(int i=0;i<16;++i)frag[i]=(__bf16)0.0f;
     }
+}
+__device__ __forceinline__ float2 param_at_safe(const Weight& w,int row,int g){
+    if(row>=w.l.n)return make_float2(0.f,0.f);
+    return param_at(w,row,g);
+}
+__device__ __forceinline__ void bf16_nibbles4(unsigned v,float2 p,bf16x16_t& f,int t){
+    int n0=(int)(v&15u),n1=(int)((v>>4)&15u),n2=(int)((v>>8)&15u),n3=(int)((v>>12)&15u);
+    f[4*t+0]=(__bf16)((float(n0)+p.y)*p.x);
+    f[4*t+1]=(__bf16)((float(n1)+p.y)*p.x);
+    f[4*t+2]=(__bf16)((float(n2)+p.y)*p.x);
+    f[4*t+3]=(__bf16)((float(n3)+p.y)*p.x);
+}
+// Decode both K16 WMMA B fragments of a K32 packed tile from one uint4 load.
+__device__ __forceinline__ void load_bf16_frags_w32(const Weight& w,int row,int kt,float2 p,bf16x16_t& fe,bf16x16_t& fo){
+    if(row>=w.l.n){
+        #pragma unroll
+        for(int i=0;i<16;++i){fe[i]=fo[i]=(__bf16)0.0f;}
+        return;
+    }
+    const int k=w.l.k;
+    size_t tile=(size_t)(row>>3)*(k/32)+(kt>>5);
+    size_t base=tile*128+(row&7)*16;
+    uint4 raw=*reinterpret_cast<const uint4*>(w.codes+base);
+    bf16_nibbles4(raw.x&0xffffu,p,fe,0);
+    bf16_nibbles4(raw.y&0xffffu,p,fe,1);
+    bf16_nibbles4(raw.z&0xffffu,p,fe,2);
+    bf16_nibbles4(raw.w&0xffffu,p,fe,3);
+    bf16_nibbles4(raw.x>>16,p,fo,0);
+    bf16_nibbles4(raw.y>>16,p,fo,1);
+    bf16_nibbles4(raw.z>>16,p,fo,2);
+    bf16_nibbles4(raw.w>>16,p,fo,3);
 }
 __device__ __forceinline__ void load_bf16_frag_w(const Weight& w,int row,int kt,int phase,bf16x16_t& frag){
     if(row>=w.l.n){
@@ -251,21 +311,23 @@ __global__ void a8_seg_kernel(Job job,Shape sh,float* partial,int segments,bool 
         if(hi>k)hi=k;
         v8i_t ci={0,0,0,0,0,0,0,0},cib={0,0,0,0,0,0,0,0};
         for(int kb=lo;kb<hi;kb+=32){
-            v4i_t a0={0,0,0,0},a1={0,0,0,0};
-            load_a8_frag(w0,local_row0+r16,kb,a0,a1);
-            v4i_t b0={0,0,0,0},b1={0,0,0,0};
-            if(valid_tok){
-                const int* ap=reinterpret_cast<const int*>(arow+kb);
-                b0[0]=ap[0];b0[1]=ap[1];b0[2]=ap[2];b0[3]=ap[3];
-                b1[0]=ap[4];b1[1]=ap[5];b1[2]=ap[6];b1[3]=ap[7];
-            }
-            ci=wmma_i8(a0,b0,ci);
-            ci=wmma_i8(a1,b1,ci);
+            v4i_t b0,b1;
+            load_a8_act_u4(arow,kb,valid_tok,b0,b1);
+            uint4 rg=load_a8_u4(w0,local_row0+r16,kb);
+            uint4 ru=SWI?load_a8_u4(*w1,local_row0+r16,kb):make_uint4(0,0,0,0);
+            v4i_t a=a8_half(rg,0);
             if(SWI){
-                v4i_t c0={0,0,0,0},c1={0,0,0,0};
-                load_a8_frag(*w1,local_row0+r16,kb,c0,c1);
-                cib=wmma_i8(c0,b0,cib);
-                cib=wmma_i8(c1,b1,cib);
+                v4i_t c=a8_half(ru,0);
+                ci=wmma_i8(a,b0,ci);
+                cib=wmma_i8(c,b0,cib);
+                a=a8_half(rg,1);
+                c=a8_half(ru,1);
+                ci=wmma_i8(a,b1,ci);
+                cib=wmma_i8(c,b1,cib);
+            }else{
+                ci=wmma_i8(a,b0,ci);
+                a=a8_half(rg,1);
+                ci=wmma_i8(a,b1,ci);
             }
         }
         int asum=valid_tok?job.a.sums[(size_t)rr*G+g]:0;
@@ -305,6 +367,29 @@ __global__ void a8_seg_kernel(Job job,Shape sh,float* partial,int segments,bool 
     }
 }
 
+__device__ __forceinline__ uint4 load_w32_raw(const Weight& w,int row,int kt){
+    if(row>=w.l.n)return make_uint4(0,0,0,0);
+    const int k=w.l.k;
+    size_t tile=(size_t)(row>>3)*(k/32)+(kt>>5);
+    size_t base=tile*128+(row&7)*16;
+    return *reinterpret_cast<const uint4*>(w.codes+base);
+}
+__device__ __forceinline__ void bf16_lut4(unsigned v,const __bf16* r,bf16x16_t& f,int t){
+    f[4*t+0]=r[v&15u];
+    f[4*t+1]=r[(v>>4)&15u];
+    f[4*t+2]=r[(v>>8)&15u];
+    f[4*t+3]=r[(v>>12)&15u];
+}
+__device__ __forceinline__ void bf16_decode_lut32(uint4 raw,const __bf16* r,bf16x16_t& fe,bf16x16_t& fo){
+    bf16_lut4(raw.x&0xffffu,r,fe,0);
+    bf16_lut4(raw.y&0xffffu,r,fe,1);
+    bf16_lut4(raw.z&0xffffu,r,fe,2);
+    bf16_lut4(raw.w&0xffffu,r,fe,3);
+    bf16_lut4(raw.x>>16,r,fo,0);
+    bf16_lut4(raw.y>>16,r,fo,1);
+    bf16_lut4(raw.z>>16,r,fo,2);
+    bf16_lut4(raw.w>>16,r,fo,3);
+}
 // ---- BF16 segment kernel (W4A16) ----------------------------------------
 template<bool SWI>
 __global__ void bf16_seg_kernel(Job job,Shape sh,float* partial,int segments){
@@ -339,15 +424,65 @@ __global__ void bf16_seg_kernel(Job job,Shape sh,float* partial,int segments){
     f32x8_t acc={0,0,0,0,0,0,0,0};
     f32x8_t accb={0,0,0,0,0,0,0,0};
     const int a_row=row_base+lane_lo;
-    for(int kt=kt_lo;kt<kt_hi;kt+=16){
-        bf16x16_t a_frag,b_frag;
-        load_bf16_frag_x(job.x,a_row,k,kt,job.m,a_frag);
-        load_bf16_frag_w(w0,n_tile+lane_lo,kt,w0.l.phase,b_frag);
-        acc=wmma_bf16(a_frag,b_frag,acc);
-        if(SWI){
-            bf16x16_t b2;
-            load_bf16_frag_w(*w1,n_tile+lane_lo,kt,w1->l.phase,b2);
-            accb=wmma_bf16(a_frag,b2,accb);
+    const bool fast32=(kt_lo%32==0)&&(kt_hi%32==0)&&
+        (!SWI||(w1->l.phase==w0.l.phase&&w1->l.k==k));
+    __shared__ __bf16 lut0[4][16][17];
+    __shared__ __bf16 lut1[4][16][17];
+    if(fast32){
+        const int phase=w0.l.phase;
+        const int wrow=n_tile+lane_lo;
+        __bf16* r0=&lut0[wave][0][0];
+        __bf16* r1=&lut1[wave][0][0];
+        int kt=kt_lo;
+        while(kt<kt_hi){
+            const int g=(phase+kt)>>8;
+            int gend=(g+1)*256-phase;
+            if(gend>kt_hi)gend=kt_hi;
+            const float2 p0=param_at_safe(w0,wrow,g);
+            float2 p1{0.f,0.f};
+            if(SWI)p1=param_at_safe(*w1,wrow,g);
+            if(lane<16){
+                __bf16* a0=&lut0[wave][lane][0];
+                #pragma unroll
+                for(int n=0;n<16;n++)a0[n]=(wrow<w0.l.n)?(__bf16)((float(n)+p0.y)*p0.x):(__bf16)0.0f;
+                if(SWI){
+                    __bf16* a1=&lut1[wave][lane][0];
+                    #pragma unroll
+                    for(int n=0;n<16;n++)a1[n]=(wrow<w1->l.n)?(__bf16)((float(n)+p1.y)*p1.x):(__bf16)0.0f;
+                }
+            }
+            __syncwarp();
+            const __bf16* l0=&r0[lane_lo*17];
+            const __bf16* l1=SWI?&r1[lane_lo*17]:nullptr;
+            for(;kt<gend;kt+=32){
+                bf16x16_t ae,ao,be,bo;
+                load_bf16_frag_x(job.x,a_row,k,kt,job.m,ae);
+                load_bf16_frag_x(job.x,a_row,k,kt+16,job.m,ao);
+                uint4 raw0=load_w32_raw(w0,wrow,kt);
+                bf16_decode_lut32(raw0,l0,be,bo);
+                acc=wmma_bf16(ae,be,acc);
+                acc=wmma_bf16(ao,bo,acc);
+                if(SWI){
+                    bf16x16_t ce,co;
+                    uint4 raw1=load_w32_raw(*w1,wrow,kt);
+                    bf16_decode_lut32(raw1,l1,ce,co);
+                    accb=wmma_bf16(ae,ce,accb);
+                    accb=wmma_bf16(ao,co,accb);
+                }
+            }
+            __syncwarp();
+        }
+    }else{
+        for(int kt=kt_lo;kt<kt_hi;kt+=16){
+            bf16x16_t a_frag,b_frag;
+            load_bf16_frag_x(job.x,a_row,k,kt,job.m,a_frag);
+            load_bf16_frag_w(w0,n_tile+lane_lo,kt,w0.l.phase,b_frag);
+            acc=wmma_bf16(a_frag,b_frag,acc);
+            if(SWI){
+                bf16x16_t b2;
+                load_bf16_frag_w(*w1,n_tile+lane_lo,kt,w1->l.phase,b2);
+                accb=wmma_bf16(a_frag,b2,accb);
+            }
         }
     }
     const int out_n=n_tile+lane_lo;
@@ -399,15 +534,13 @@ __global__ void a8_quarters_kernel(Job job,Shape sh,float* partial,int split){
         if(lo>=hi)continue;
         v8i_t ci={0,0,0,0,0,0,0,0};
         for(int kb=lo;kb<hi;kb+=32){
-            v4i_t a0={0,0,0,0},a1={0,0,0,0};
-            load_a8_frag(w0,local_row0+r16,kb,a0,a1);
-            v4i_t b0={0,0,0,0},b1={0,0,0,0};
-            if(valid_tok){
-                const int* ap=reinterpret_cast<const int*>(arow+kb);
-                b0[0]=ap[0];b0[1]=ap[1];b0[2]=ap[2];b0[3]=ap[3];
-                b1[0]=ap[4];b1[1]=ap[5];b1[2]=ap[6];b1[3]=ap[7];
-            }
-            ci=wmma_i8(a0,b0,ci);ci=wmma_i8(a1,b1,ci);
+            v4i_t b0,b1;
+            load_a8_act_u4(arow,kb,valid_tok,b0,b1);
+            uint4 rg=load_a8_u4(w0,local_row0+r16,kb);
+            v4i_t a=a8_half(rg,0);
+            ci=wmma_i8(a,b0,ci);
+            a=a8_half(rg,1);
+            ci=wmma_i8(a,b1,ci);
         }
         int asum=0;
         if(valid_tok){
@@ -516,30 +649,28 @@ __global__ void select_top_kernel(Job job,const float* logits){
     const float* rowp=src+(size_t)row*n;
     for(int c=tid;c<n;c+=blockDim.x){
         float sc=rowp[c];
-        const Hit& last=local[15];
+        const Hit last=local[15];
         if(sc>last.score||(sc==last.score&&c<last.id)){
             Hit h{sc,c};
-            int pos=15;
-            while(pos>0&&(h.score>local[pos-1].score||
-                   (h.score==local[pos-1].score&&h.id<local[pos-1].id))){
-                local[pos]=local[pos-1];
-                --pos;
+            #pragma unroll
+            for(int j=0;j<16;++j){
+                const Hit cur=local[j];
+                const bool better=(h.score>cur.score)||
+                                  (h.score==cur.score&&h.id<cur.id);
+                if(better){local[j]=h;h=cur;}
             }
-            local[pos]=h;
         }
     }
     __shared__ Hit cand[4096];
+    __shared__ int used[256];
     #pragma unroll
     for(int i=0;i<16;++i)cand[tid*16+i]=local[i];
+    used[tid]=0;
     __syncthreads();
-    int lane=tid&31,warp=tid>>5;
+    const int lane=tid&31,warp=tid>>5;
     for(int pass=0;pass<16;++pass){
-        Hit best{-CUDART_INF_F,INT_MAX};
-        #pragma unroll
-        for(int j=0;j<16;++j){
-            Hit h=cand[tid*16+j];
-            if(h.score>best.score||(h.score==best.score&&h.id<best.id))best=h;
-        }
+        const int u=used[tid];
+        Hit best=cand[tid*16+u];
         for(int d=16;d>0;d>>=1){
             float os=__shfl_xor_sync(0xffffffffu,best.score,d);
             int oi=__shfl_xor_sync(0xffffffffu,best.id,d);
@@ -549,7 +680,7 @@ __global__ void select_top_kernel(Job job,const float* logits){
         __syncthreads();
         if(tid==0){
             float b=-CUDART_INF_F;int bi=INT_MAX;
-            int nw=blockDim.x>>5;
+            const int nw=blockDim.x>>5;
             for(int wp=0;wp<nw;++wp){
                 if(sm_s[wp]>b||(sm_s[wp]==b&&sm_i[wp]<bi)){b=sm_s[wp];bi=sm_i[wp];}
             }
@@ -557,12 +688,8 @@ __global__ void select_top_kernel(Job job,const float* logits){
             job.top[row*16+pass]=Hit{b,job.base_id+bi};
         }
         __syncthreads();
-        float ws=win_s;int wi=win_i;
-        #pragma unroll
-        for(int j=0;j<16;++j){
-            int idx=tid*16+j;
-            if(cand[idx].id==wi&&cand[idx].score==ws)cand[idx].score=-CUDART_INF_F;
-        }
+        const float ws=win_s;const int wi=win_i;
+        if(u<16&&cand[tid*16+u].id==wi&&cand[tid*16+u].score==ws)used[tid]=u+1;
         __syncthreads();
     }
 }
