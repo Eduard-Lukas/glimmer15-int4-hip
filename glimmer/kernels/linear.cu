@@ -513,6 +513,154 @@ __global__ void bf16_seg_kernel(Job job,Shape sh,float* partial,int segments){
 }
 
 // ---- quarters reference shard kernel (A8, compact, count==1) ------------
+
+
+// Prefill SwiGLU variant for m>16, split1, single segment: two token tiles
+// per warp share the two weight loads/unpacks; four independent WMMA chains
+// and the same ordered gate/up group sums as a8_seg_kernel<true>.
+__global__ void a8_swi32_kernel(Job job,Shape sh,float* partial){
+    const int waves=blockDim.x>>5,tile=waves*16;
+    const int wave=threadIdx.x>>5,lane=threadIdx.x&31;
+    const int r16=lane&15,half=lane>>4;
+    const int row_base=blockIdx.x*32;
+    const int rows0=min(16,job.m-row_base);
+    const int rows1=min(16,max(0,job.m-(row_base+16)));
+    if(rows0<=0)return;
+    const int local_row0=blockIdx.y*tile+wave*16;
+    const Weight& w0=job.w[0]; const Weight& w1=job.w[1];
+    if(local_row0>=w0.l.n)return;
+    const int k=w0.l.k,G=w0.l.groups(),outw=sh.outw;
+    const int rr0=row_base+r16,rr1=row_base+16+r16;
+    const bool valid0=r16<rows0,valid1=r16<rows1;
+    const int8_t* arow0=valid0?job.a.a+(size_t)rr0*k:nullptr;
+    const int8_t* arow1=valid1?job.a.a+(size_t)rr1*k:nullptr;
+    float acc0[8]={0,0,0,0,0,0,0,0},accb0[8]={0,0,0,0,0,0,0,0};
+    float acc1[8]={0,0,0,0,0,0,0,0},accb1[8]={0,0,0,0,0,0,0,0};
+    for(int g=0;g<G;++g){
+        int lo=g*256-w0.l.phase;
+        int hi=lo+256;
+        if(lo<0)lo=0;
+        if(hi>k)hi=k;
+        v8i_t ci0={0,0,0,0,0,0,0,0},cib0={0,0,0,0,0,0,0,0};
+        v8i_t ci1={0,0,0,0,0,0,0,0},cib1={0,0,0,0,0,0,0,0};
+        for(int kb=lo;kb<hi;kb+=32){
+            uint4 rg=load_a8_u4(w0,local_row0+r16,kb);
+            uint4 ru=load_a8_u4(w1,local_row0+r16,kb);
+            v4i_t ag=a8_half(rg,0),au=a8_half(ru,0);
+            v4i_t bg=a8_half(rg,1),bu=a8_half(ru,1);
+            v4i_t b00,b01,b10,b11;
+            load_a8_act_u4(arow0,kb,valid0,b00,b01);
+            load_a8_act_u4(arow1,kb,valid1,b10,b11);
+            ci0=wmma_i8(ag,b00,ci0); cib0=wmma_i8(au,b00,cib0);
+            ci1=wmma_i8(ag,b10,ci1); cib1=wmma_i8(au,b10,cib1);
+            ci0=wmma_i8(bg,b01,ci0); cib0=wmma_i8(bu,b01,cib0);
+            ci1=wmma_i8(bg,b11,ci1); cib1=wmma_i8(bu,b11,cib1);
+        }
+        int asum0=valid0?job.a.sums[(size_t)rr0*G+g]:0;
+        int asum1=valid1?job.a.sums[(size_t)rr1*G+g]:0;
+        #pragma unroll
+        for(int kk=0;kk<8;kk++){
+            int out_row=local_row0+2*kk+half;
+            if(out_row>=w0.l.n)continue;
+            float2 p0=param_at(w0,out_row,g);
+            float2 p1=param_at(w1,out_row,g);
+            if(valid0){
+                acc0[kk]=__fadd_rn(acc0[kk],term(int(ci0[kk]),asum0,p0));
+                accb0[kk]=__fadd_rn(accb0[kk],term(int(cib0[kk]),asum0,p1));
+            }
+            if(valid1){
+                acc1[kk]=__fadd_rn(acc1[kk],term(int(ci1[kk]),asum1,p0));
+                accb1[kk]=__fadd_rn(accb1[kk],term(int(cib1[kk]),asum1,p1));
+            }
+        }
+    }
+    #pragma unroll
+    for(int kk=0;kk<8;kk++){
+        int out_row=local_row0+2*kk+half;
+        if(out_row>=w0.l.n)continue;
+        if(valid0){
+            partial[((size_t)rr0)*outw+out_row]=acc0[kk];
+            partial[((size_t)job.m+rr0)*outw+out_row]=accb0[kk];
+        }
+        if(valid1){
+            partial[((size_t)rr1)*outw+out_row]=acc1[kk];
+            partial[((size_t)job.m+rr1)*outw+out_row]=accb1[kk];
+        }
+    }
+}
+
+// Prefill variant of the non-SwiGLU segment kernel: one warp covers two
+// 16-token tiles for the same weight tile. Weight load/unpack is shared;
+// integer WMMA accumulation and ordered group terms stay identical per row.
+__global__ void a8_seg32_kernel(Job job,Shape sh,float* partial,int segments){
+    const int waves=blockDim.x>>5,tile=waves*16;
+    const int wave=threadIdx.x>>5,lane=threadIdx.x&31;
+    const int r16=lane&15,half=lane>>4;
+    const int row_base=blockIdx.x*32;
+    const int rows0=min(16,job.m-row_base);
+    const int rows1=min(16,max(0,job.m-(row_base+16)));
+    if(rows0<=0)return;
+    int wi=0,block_local=blockIdx.y*tile,acc_blocks=0;
+    for(int i=0;i<job.count;++i){
+        int nb=(job.w[i].l.n+tile-1)/tile;
+        if(int(blockIdx.y)<acc_blocks+nb){wi=i;block_local=(int(blockIdx.y)-acc_blocks)*tile;break;}
+        acc_blocks+=nb;
+    }
+    const Weight& w0=job.w[wi];
+    const int local_row0=block_local+wave*16;
+    if(local_row0>=w0.l.n)return;
+    const int k=w0.l.k,G=w0.l.groups(),outw=sh.outw;
+    const int rr0=row_base+r16,rr1=row_base+16+r16;
+    const bool valid0=r16<rows0,valid1=r16<rows1;
+    const int8_t* arow0=valid0?job.a.a+(size_t)rr0*k:nullptr;
+    const int8_t* arow1=valid1?job.a.a+(size_t)rr1*k:nullptr;
+    int gb=0,ge=G;
+    if(segments>1){
+        gb=split_begin(G,segments,int(blockIdx.z));
+        ge=split_begin(G,segments,int(blockIdx.z)+1);
+        gb=min(gb,G);ge=min(ge,G);
+    }
+    const int off_wi=sh.offset[wi];
+    float acc0[8]={0,0,0,0,0,0,0,0};
+    float acc1[8]={0,0,0,0,0,0,0,0};
+    for(int g=gb;g<ge;++g){
+        int lo=g*256-w0.l.phase;
+        int hi=lo+256;
+        if(lo<0)lo=0;
+        if(hi>k)hi=k;
+        v8i_t ci0={0,0,0,0,0,0,0,0},ci1={0,0,0,0,0,0,0,0};
+        for(int kb=lo;kb<hi;kb+=32){
+            uint4 rg=load_a8_u4(w0,local_row0+r16,kb);
+            v4i_t alo=a8_half(rg,0),ahi=a8_half(rg,1);
+            v4i_t b00,b01,b10,b11;
+            load_a8_act_u4(arow0,kb,valid0,b00,b01);
+            load_a8_act_u4(arow1,kb,valid1,b10,b11);
+            ci0=wmma_i8(alo,b00,ci0);
+            ci1=wmma_i8(alo,b10,ci1);
+            ci0=wmma_i8(ahi,b01,ci0);
+            ci1=wmma_i8(ahi,b11,ci1);
+        }
+        int asum0=valid0?job.a.sums[(size_t)rr0*G+g]:0;
+        int asum1=valid1?job.a.sums[(size_t)rr1*G+g]:0;
+        #pragma unroll
+        for(int kk=0;kk<8;++kk){
+            int out_row=local_row0+2*kk+half;
+            if(out_row>=w0.l.n)continue;
+            float2 p0=param_at(w0,out_row,g);
+            if(valid0)acc0[kk]=__fadd_rn(acc0[kk],term(int(ci0[kk]),asum0,p0));
+            if(valid1)acc1[kk]=__fadd_rn(acc1[kk],term(int(ci1[kk]),asum1,p0));
+        }
+    }
+    #pragma unroll
+    for(int kk=0;kk<8;kk++){
+        int out_row=local_row0+2*kk+half;
+        if(out_row>=w0.l.n)continue;
+        int col=off_wi+out_row;
+        if(valid0)partial[((size_t)blockIdx.z*job.m+rr0)*outw+col]=acc0[kk];
+        if(valid1)partial[((size_t)blockIdx.z*job.m+rr1)*outw+col]=acc1[kk];
+    }
+}
+
 // Same 16x64 WMMA tile as a8_seg_kernel, one K shard (blockIdx.y) accumulated
 // in ascending group order; group ranges are clipped to [low, high) and the
 // shard-boundary group (k>=9984) uses half_sums as its activation sum.
@@ -1182,9 +1330,17 @@ cudaError_t launch(const Job& request,void* scratch,size_t bytes,cudaStream_t s)
             int sbw=0;
             if(j.swiglu)sbw=(j.w[0].l.n+stile-1)/stile;
             else for(int i=0;i<j.count;++i)sbw+=(j.w[i].l.n+stile-1)/stile;
-            dim3 grid((m+15)/16,sbw,plan.segments);
-            if(j.swiglu)a8_seg_kernel<true><<<grid,32*swaves,0,s>>>(j,sh,part,plan.segments,plan.group);
-            else a8_seg_kernel<false><<<grid,32*swaves,0,s>>>(j,sh,part,plan.segments,plan.group);
+            if(!j.swiglu&&m>16&&!plan.group){
+                dim3 grid((m+31)/32,sbw,plan.segments);
+                a8_seg32_kernel<<<grid,32*swaves,0,s>>>(j,sh,part,plan.segments);
+            }else if(j.swiglu&&m>16&&j.split==1&&plan.segments==1&&!plan.group){
+                dim3 grid((m+31)/32,sbw,1);
+                a8_swi32_kernel<<<grid,32*swaves,0,s>>>(j,sh,part);
+            }else{
+                dim3 grid((m+15)/16,sbw,plan.segments);
+                if(j.swiglu)a8_seg_kernel<true><<<grid,32*swaves,0,s>>>(j,sh,part,plan.segments,plan.group);
+                else a8_seg_kernel<false><<<grid,32*swaves,0,s>>>(j,sh,part,plan.segments,plan.group);
+            }
         }
     }else{
         dim3 grid(nblocks_w,(m+15)/16,plan.segments);
