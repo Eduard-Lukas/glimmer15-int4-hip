@@ -836,8 +836,11 @@ struct Session {
         int chunks=(suffix-1)/batch,last=suffix-chunks*batch;
         // Pack a short ragged tail into one causal 128-row block. Never
         // overwrite a live draft-ring slot by speculatively padding it.
-        int pad=batch>128&&last>64&&last<128&&p+128-last<=std::min(d::W,ranks[0]->allocation)
-                &&env("GLIMMER_PP_PAD",1)?128-last:0;
+        int pad=0;
+        if(batch>=64&&env("GLIMMER_PP_PAD",1)){
+            if(last>64&&last<128&&p+128-last<=std::min(d::W,ranks[0]->allocation))pad=128-last;
+            else if(chunks>0&&last>16&&last<=64&&p+64-last<=std::min(d::W,ranks[0]->allocation))pad=64-last;
+        }
         int tail=last==batch||pad?0:(last-1)/16;
         last-=16*tail;
         int early=(!resident&&!serial&&!getenv("GLIMMER_AUDIT")&&!env("GLIMMER_NO_DRAFT_SKIP",0))?std::max(0,(p-d::W)/batch):0;
