@@ -1,55 +1,56 @@
-// A dense, single-block oracle for the 16-token CUDA attention fixtures.
-// WMMA on CPU-decoded Q,K,V. No ring, grouped flash tile, packed KV,
-// partial merge, or fused quantization. Materialize QK and numerator.
+// HIP/gfx1100 replacement for the sm86 WMMA oracle: dense single-block
+// reference for the 16-token attention fixtures. The math contract is kept
+// (FP32 QK scores, two-part BF16 softmax numerator, dense P*V, BF16 output
+// rounding with the gated residual); the tensor-core fragment layout and the
+// per-instruction accumulation order are not, because gfx1100 WMMA reduces
+// differently from mma.sync.m16n8k16 anyway. Fixture comparisons that were
+// bit-exact on sm86 are therefore only meaningful as tolerances here.
 namespace proof {
-namespace wm=nvcuda::wmma;
 
 __global__ void direct(const B* q,const B* k,const B* v,const B* gate,B* out) {
-    int h=blockIdx.x,l=threadIdx.x;
-    __shared__ __align__(32) float scores[16][16],y[16][128],den[16];
+    const int h=blockIdx.x;
+    const int t=threadIdx.x;           // 0..15: one query row per lane
+    const int kvh=h/16;
     __shared__ __align__(32) B p[2][16][16];
-    using A=wm::fragment<wm::matrix_a,16,16,16,B,wm::row_major>;
-    using D=wm::fragment<wm::accumulator,16,16,16,float>;
-    D dot;
-    wm::fill_fragment(dot,0.f);
-    for(int col=0;col<128;col+=16){
-        A left;
-        wm::fragment<wm::matrix_b,16,16,16,B,wm::col_major> right;
-        wm::load_matrix_sync(left,q+128*h+col,4096);
-        wm::load_matrix_sync(right,k+128*(h/16)+col,256);
-        wm::mma_sync(dot,left,right,dot);
-    }
-    wm::store_matrix_sync(&scores[0][0],dot,16,wm::mem_row_major);
-    __syncwarp();
-    if(l<16){
-        float mx=-INFINITY,e[16],s[4]={};
-        for(int j=0;j<=l;j++)mx=fmaxf(mx,scores[l][j]);
+    __shared__ __align__(32) float den[16];
+    if(t<16){
+        float s[16],e[16];
         for(int j=0;j<16;j++){
-            e[j]=j<=l?expf(__fmul_rn(scores[l][j],0.08838834764831845f)-
-                             __fmul_rn(mx,0.08838834764831845f)):0.f;
-            s[j%8/2]+=e[j];
-            p[0][l][j]=B(e[j]);
-            p[1][l][j]=B(e[j]-float(p[0][l][j]));
+            float dot=0.f;
+            if(j<=t){
+                const B* qr=q+t*4096+h*128;
+                const B* kr=k+j*256+kvh*128;
+                for(int c=0;c<128;c++)dot+=float(qr[c])*float(kr[c]);
+            }
+            s[j]=dot;
         }
-        den[l]=(s[0]+s[1])+(s[2]+s[3]);
-    }
-    __syncwarp();
-    for(int c=0;c<128;c+=16){
-        D d;
-        wm::fill_fragment(d,0.f);
-        wm::fragment<wm::matrix_b,16,16,16,B,wm::row_major> right;
-        wm::load_matrix_sync(right,v+128*(h/16)+c,256);
-        for(int j=0;j<2;j++){
-            A left;
-            wm::load_matrix_sync(left,&p[j][0][0],16);
-            wm::mma_sync(d,left,right,d);
+        float mx=-INFINITY;
+        for(int j=0;j<=t;j++)mx=fmaxf(mx,s[j]);
+        const float scale=0.08838834764831845f;
+        float part[4]={};
+        for(int j=0;j<16;j++){
+            e[j]=j<=t?expf(__fmul_rn(s[j],scale)-__fmul_rn(mx,scale)):0.f;
+            part[j%8/2]+=e[j];
+            p[0][t][j]=B(e[j]);
+            p[1][t][j]=B(e[j]-float(p[0][t][j]));
         }
-        wm::store_matrix_sync(&y[0][c],d,128,wm::mem_row_major);
+        den[t]=(part[0]+part[1])+(part[2]+part[3]);
     }
-    __syncwarp();
-    for(int j=l;j<16*128;j+=32){
-        int r=j/128,i=r*4096+h*128+j%128;
-        out[i]=B(float(B(y[r][j%128]/den[r]))*float(B(1.f/(1.f+expf(-float(gate[i]))))));
+    __syncthreads();
+    // Each thread owns one output column for all 16 rows.
+    for(int c=t;c<128;c+=blockDim.x){
+        for(int r=0;r<16;r++){
+            float y0=0.f,y1=0.f;
+            const B* vr=v+ (kvh*128+c);
+            for(int j=0;j<=r;j++){
+                const float vv=float(vr[j*256]);
+                y0+=float(p[0][r][j])*vv;
+                y1+=float(p[1][r][j])*vv;
+            }
+            const int i=r*4096+h*128+c;
+            const float sig=1.f/(1.f+expf(-float(gate[i])));
+            out[i]=B(float(B((y0+y1)/den[r]))*float(B(sig)));
+        }
     }
 }
 

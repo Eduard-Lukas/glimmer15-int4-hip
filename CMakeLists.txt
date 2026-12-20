@@ -116,14 +116,67 @@ if(GLIMMER_HIP)
     runner/control.hpp runner/request.hpp runner/prefill_bench.cuh
     glimmer/draft/dflash_engine.hpp glimmer/runtime/graph.cuh)
 
-  add_custom_command(OUTPUT glimmer_runner
-    COMMAND ${HIPCC} ${GL_HIP_LINK_FLAGS}
-      ${hip_runner_objects} runner.o
-      $<TARGET_FILE:glimmer_weights> $<TARGET_FILE:glimmer_host>
-      -lgomp -lcrypto -o ${CMAKE_CURRENT_BINARY_DIR}/glimmer_runner
-    DEPENDS runner.o ${hip_runner_objects} glimmer_weights glimmer_host
-    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} VERBATIM)
+    add_custom_command(OUTPUT glimmer_runner
+      COMMAND ${HIPCC} ${GL_HIP_LINK_FLAGS}
+        ${hip_runner_objects} runner.o
+        $<TARGET_FILE:glimmer_weights> $<TARGET_FILE:glimmer_host>
+        -lgomp -lcrypto -o ${CMAKE_CURRENT_BINARY_DIR}/glimmer_runner
+      DEPENDS runner.o ${hip_runner_objects} glimmer_weights glimmer_host
+      WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} VERBATIM)
   add_custom_target(runner ALL DEPENDS glimmer_runner)
+
+  # ---- HIP parity tests (ported from the sm86 CUDA suites) -----------------
+  # The full fixture suites need the private sm86 reference tensors. These
+  # binaries always build; the synthetic/attention/bench modes need no
+  # fixtures and are registered with CTest.
+  add_custom_command(OUTPUT test_block_b_linear_hip.o
+    COMMAND ${HIPCC} ${GL_HIP_FLAGS} -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_block_b_linear.cu -o test_block_b_linear_hip.o
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_block_b_linear.cu
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/parity/dense_replay.cuh
+            ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/kernels/linear.cuh
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} VERBATIM)
+  add_custom_command(OUTPUT test_block_c_target_hip.o
+    COMMAND ${HIPCC} ${GL_HIP_FLAGS} -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_block_c_target.cu -o test_block_c_target_hip.o
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_block_c_target.cu
+            ${CMAKE_CURRENT_SOURCE_DIR}/tests/parity/fast_control.cuh
+            ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/target/target_engine.hpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/runtime/graph.cuh
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} VERBATIM)
+  add_custom_command(OUTPUT test_block_de_hip.o
+    COMMAND ${HIPCC} ${GL_HIP_FLAGS} -c ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_block_de.cu -o test_block_de_hip.o
+    DEPENDS ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_block_de.cu
+            ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/tp/tp.hpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/draft/dflash_engine.hpp
+            ${CMAKE_CURRENT_SOURCE_DIR}/glimmer/runtime/graph.cuh
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} VERBATIM)
+  add_custom_command(OUTPUT test_block_b_linear_hip
+    COMMAND ${HIPCC} ${GL_HIP_LINK_FLAGS} test_block_b_linear_hip.o linear.o
+      $<TARGET_FILE:glimmer_weights> -lgomp -lcrypto -o test_block_b_linear_hip
+    DEPENDS test_block_b_linear_hip.o linear.o glimmer_weights
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} VERBATIM)
+  add_custom_command(OUTPUT test_block_c_target_hip
+    COMMAND ${HIPCC} ${GL_HIP_LINK_FLAGS} test_block_c_target_hip.o
+      linear.o attn_prep.o attn_sm86.o norm_quant_sm86.o attention.o target_engine.o
+      $<TARGET_FILE:glimmer_weights> -lgomp -lcrypto -o test_block_c_target_hip
+    DEPENDS test_block_c_target_hip.o linear.o attn_prep.o attn_sm86.o norm_quant_sm86.o attention.o target_engine.o glimmer_weights
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} VERBATIM)
+  add_custom_command(OUTPUT test_block_de_hip
+    COMMAND ${HIPCC} ${GL_HIP_LINK_FLAGS} test_block_de_hip.o
+      runtime.o linear.o attn_prep.o attn_sm86.o norm_quant_sm86.o attention.o target_engine.o
+      dflash_engine.o spec_commit.o selector_sm86.o tp_collectives.o
+      $<TARGET_FILE:glimmer_weights> -lgomp -lcrypto -o test_block_de_hip
+    DEPENDS test_block_de_hip.o runtime.o linear.o attn_prep.o attn_sm86.o norm_quant_sm86.o attention.o target_engine.o dflash_engine.o spec_commit.o selector_sm86.o tp_collectives.o glimmer_weights
+    WORKING_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR} VERBATIM)
+  add_custom_target(hip_tests ALL DEPENDS test_block_b_linear_hip test_block_c_target_hip test_block_de_hip)
+  add_custom_target(hip_tests_build DEPENDS test_block_b_linear_hip test_block_c_target_hip test_block_de_hip)
+  add_test(NAME block_b_synthetic COMMAND test_block_b_linear_hip --synthetic)
+  add_test(NAME block_c_synthetic COMMAND test_block_c_target_hip --synthetic)
+  add_test(NAME block_de_synthetic COMMAND test_block_de_hip --synthetic)
+  add_test(NAME block_c_attention COMMAND test_block_c_target_hip --attention)
+  add_test(NAME logit_gate_selftest COMMAND python3 ${CMAKE_CURRENT_SOURCE_DIR}/tests/logit_gate.py selftest)
+  set_tests_properties(block_b_synthetic block_c_synthetic block_de_synthetic block_c_attention PROPERTIES TIMEOUT 1800)
+  set_tests_properties(block_c_synthetic block_de_synthetic PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=0")
+  set_tests_properties(block_b_synthetic block_c_attention PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=0")
 
 elseif(GLIMMER_CUDA)
   find_program(NVCC nvcc REQUIRED)

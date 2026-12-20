@@ -687,7 +687,32 @@ cudaError_t quantize(const bf* x, int m, int k, int phase, A8 a, bf* qdq,
     return hipGetLastError();
 }
 
-size_t workspace(const Job&) { return 0; }
+size_t workspace(const Job& job) {
+    if (job.m < 1 || job.count < 1) return 0;
+    int width = 0;
+    if (job.swiglu) width = job.w[0].l.n;
+    else for (int i = 0; i < job.count; ++i) width += job.w[i].l.n;
+    if (width <= 0) return 0;
+    size_t need = 0;
+    // Head without a full-logit buffer stages its [M,N] logits in scratch.
+    if (job.head != Head::none && !job.out) need += (size_t)job.m * width * sizeof(float);
+    // Split-K partials: mirror the split choice in launch().
+    int split = 1;
+    if (job.head == Head::none) {
+        if (job.a.a) {
+            if (width <= 512) split = 8;
+            else if (width <= 8192) split = 4;
+            else if (width < 16000) split = 4;
+        } else {
+            if (width <= 8192) split = 4;
+            else if (width < 16000) split = 2;
+        }
+        int G = job.w[0].l.groups();
+        if (split > G) split = G;
+    }
+    need += (size_t)split * (job.swiglu ? 2 : 1) * (size_t)job.m * width * sizeof(float);
+    return need;
+}
 
 
 static int8_t* g_fast_q8 = nullptr;

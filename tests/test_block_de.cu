@@ -395,6 +395,14 @@ struct Bench {
 };
 int main(int argc,char** argv){
     setbuf(stdout,nullptr);
+    if(argc==2&&string(argv[1])=="--synthetic"){
+        CU(cudaSetDevice(0));
+        accept_test();
+        boundary();
+        round_test();
+        printf("synthetic failures=%d\n",failures);
+        return failures?1:0;
+    }
     CHECK(argc>=3);
     string mode=argc>3?argv[3]:"all";
     if(mode=="wave2"||mode=="wave4"){

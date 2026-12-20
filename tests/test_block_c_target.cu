@@ -6,7 +6,6 @@
 #include <iostream>
 #include <cstring>
 #include <cmath>
-#include <mma.h>
 #include <algorithm>
 using namespace glimmer::target;
 using namespace std;
@@ -533,9 +532,31 @@ int main(int argc,char **argv) try {
     if(argc==2 && string(argv[1])=="--synthetic"){
         init_attention();
         engine_test();
+        transactions(false);
+        transactions(true);
         return failed?1:0;
     }
-    require(argc==4,"test_block_c_target FIXTURES RAW_INPUT_DIR --host|--gpu|--bench|--attention");
+    if((argc==2 || argc==3) && (string(argv[argc-1])=="--attention"||string(argv[argc-1])=="--bench")){
+        init_attention();
+        if(string(argv[argc-1])=="--attention"){
+            for(bool g:{false,true})for(int h:{8,16,32}){
+                for(int chunk:{128,256,512})attention_oracle(g,h,16,chunk);
+                attention_oracle(g,h,64,256);
+                attention_oracle(g,h,128,512);
+            }
+            attention_oracle(true,32,16,128,32752);
+            attention_oracle(true,32,16,256,8176);
+            attention_oracle(true,32,16,512,32752);
+        } else {
+            for(int L:{2048,8192,32768}) for(bool g:{false,true})
+                for(int m:{1,16,64,128}) for(int chunk:{128,256,512}){
+                    if(m>16 && L==32768)continue;
+                    bench(g,L,m,chunk);
+                }
+        }
+        return failed?1:0;
+    }
+    require(argc==4,"test_block_c_target --synthetic | FIXTURES RAW_INPUT_DIR --host|--gpu|--attention|--bench | FIXTURE_DIR --attention|--bench");
     string mode=argv[3];
     if(mode=="--attention"){
         init_attention();
