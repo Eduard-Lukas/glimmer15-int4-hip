@@ -249,3 +249,16 @@ components (nlohmann/json, MIT) remain in `third_party/`.
 
 Muse Glimmer model weights are governed by their own license and are not
 included here.
+
+
+## Authorship and AI assistance
+
+The original model, architecture and sm86 reference implementation are credited
+above. Substantial portions of this HIP/gfx1100 port, its parity tests, benchmark
+analysis and repository documentation were written by **ds41 1214**
+(`deepseek-v4.1-flash`) operating through **Hermes Agent v0.21.1** (build
+2026.9.7, upstream commit `5023da59`, Nous Research) on 2026-12-20/21, under
+the direction and control of **Eduard-Lukas**, who specified the work, reviewed
+and tested the changes and takes responsibility for the repository. Human
+authorship and copyright in the port modifications remain with Eduard-Lukas;
+see [`LICENSE`](LICENSE).
