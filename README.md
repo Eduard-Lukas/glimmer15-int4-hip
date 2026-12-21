@@ -31,6 +31,26 @@ Stock RX 7900 XTX (24 GB), greedy, official packed-INT4 weights, measured
 Numbers depend on prompt, context, clock/power state, and system configuration;
 use `tests/logit_gate.py` and the included regression tests for correctness.
 
+### Matched comparison card (vs llama.cpp)
+
+![Glimmer 1.5 30B INT4 benchmark card: decode prose/code and prefill vs llama.cpp](assets/benchmark-tile.png)
+
+This card is a separate, matched A/B run on stock clocks: greedy, low reasoning,
+prefix cache disabled, same prompts/token caps/chat template for both engines,
+median of 3 runs. Decode is capped at 256 new tokens; prefill uses a 1,543-token
+prompt. Measured medians (this port → llama.cpp):
+
+- Decode prose: **45.9 → 63.2 tok/s**
+- Decode code: **101.7 → 106.8 tok/s** (within run spread)
+- Prefill: **964 → 1,041 tok/s**
+
+Our side is commit `602650b`, official packed-INT4 target + DFlash-2, ROCm 10.2
+/ HIP 7.16.0. The llama.cpp side is build 16 (`8f3abef`) with the requantized
+`UD-Q4_K_XL` GGUF plus `Q4_K_M` DFlash draft (`n=7`, `-b 4096 -ub 2048 -fa on`).
+Because the requests include low-effort reasoning tokens and llama.cpp uses a
+different weight format, this matched A/B is not directly comparable to the
+raw-panel figures above.
+
 ## Requirements
 
 - Linux with ROCm/HIP (`hipcc`) supporting `gfx1100`; tested with the system
