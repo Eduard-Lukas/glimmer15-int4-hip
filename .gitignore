@@ -1,3 +1,10 @@
-build-hip/
+build/
+build-*/
 __pycache__/
 *.pyc
+*.pyo
+*.bak
+.rocprofv3/
+.venv/
+*.swp
+.DS_Store

@@ -8,8 +8,8 @@ it. A kernel/config change passes when the top-1 token is unchanged and the
 logit vector stays within tight tolerances; token streams must also match.
 
 Usage:
-  python3 tests/logit_gate.py record --runner build-hip/glimmer_runner \
-      --model ~/models/Muse-Glimmer-1.5-30B-INT4 \
+  python3 tests/logit_gate.py record --runner build/glimmer_runner \
+      --model /path/to/MODEL_ROOT \
       --baseline tests/baselines/logit_gate_v2.npz
   python3 tests/logit_gate.py check  --runner ... --model ... \
       --baseline tests/baselines/logit_gate_v2.npz
@@ -315,9 +315,9 @@ def main(argv=None):
     p = argparse.ArgumentParser(description=__doc__,
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
     p.add_argument("mode", choices=["record", "check", "selftest"])
-    p.add_argument("--runner", default="build-hip/glimmer_runner")
+    p.add_argument("--runner", default="build/glimmer_runner")
     p.add_argument("--model", default=os.path.expanduser(
-        "~/models/Muse-Glimmer-1.5-30B-INT4"))
+        os.environ.get("GLIMMER_MODEL_ROOT", "~/models/Muse-Glimmer-1.5-30B-INT4")))
     p.add_argument("--baseline")
     p.add_argument("--gpus", type=int, default=1)
     p.add_argument("--capacity", type=int, default=2048)

@@ -1,24 +1,25 @@
 # Glimmer runner
 
-Build the standalone CMake project one level above this directory. Keep
-`tp_probe` beside `glimmer_runner` for peer access detection. CUDA ordinals
-refer to the devices visible to the process.
+Standalone runner for the single-GPU HIP/gfx1100 port. Build the CMake project
+one level above this directory (see the root `README.md`); the examples below
+assume the build directory is `build/`. Keep `tp_probe` beside `glimmer_runner`
+for peer access detection. This build is compiled with `GLIMMER_SINGLE_GPU=1`
+and supports `--gpus 1` only.
 
 ## Plan mode
 
 Run `build/glimmer_runner MODEL_ROOT PLAN.txt`. Each non-comment line is
 `topology mode precision wire max_tokens token_file`. Whitespace separates
 the fields. The token file contains integer IDs as a flat JSON array or
-whitespace-separated text. Example plans for each device count follow.
+whitespace-separated text. Example single-GPU plan (multi-GPU plans are not
+supported by this build):
 
 ```text
 1 graph a8 fp32 1024 input.json
-2 graph mix bf16 1024 input.json
-4 graph mix bf16 1024 input.json
 ```
 
-For multi-GPU plans set `GLIMMER_DRAFT_TP=2`. The equivalent single-case
-invocation is `build/glimmer_runner MODEL_ROOT 1 graph a8 fp32 1024 input.json`.
+The equivalent single-case invocation is
+`build/glimmer_runner MODEL_ROOT 1 graph a8 fp32 1024 input.json`.
 Use `serial` instead of `graph` for single-token target decoding. Plan mode
 keeps its original minimum of two output tokens. In both modes the graph
 captures one round per device and may be recaptured as the context grows.
@@ -50,8 +51,8 @@ Use 1 to 16384 output tokens. Input length plus the output budget plus
 or `--max-context` (32 to 65536, default 12288). Above 32768 the runner uses
 the tiled global attention fallback and checks free VRAM on each device
 before allocating the split workspace. If startup fails, choose a smaller
-capacity. A single RTX 3090 ran a 36864-token input at capacity 65536.
-This checks allocation and execution, not long-context answer quality.
+capacity. Long-context allocation and execution were smoke-tested on the upstream RTX 3090
+reference; they have not been quality-validated for this HIP port.
 
 Supply the full history for each request. The runner compares token IDs
 with the previous prompt and restores the longest common prefix. At least
@@ -88,7 +89,7 @@ supports `low`, `medium`, `high` and `xhigh`. Recipient priming implements
 user messages become `content`, and ATEM invocations become `tool_calls`.
 The frontend accepts auto, none, required and named tool choices. It
 serializes requests and can stream SSE deltas while the model runs. See
-the [HTTP examples](../../../../README.md#local-openai-compatible-api).
+the [HTTP API section](../README.md#http-api).
 
 ## Optional projection
 

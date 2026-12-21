@@ -66,7 +66,7 @@ if(GLIMMER_HIP)
   add_hip_object(target_engine.o glimmer/target/target_engine.cu
     glimmer/target/target_engine.hpp glimmer/kernels/norm_internal.cuh glimmer/kernels/attn_prep.cuh)
 
-  # kernel / prefill / draft objects (ported by the kernel workstreams)
+  # kernel / prefill / draft objects
   add_hip_object(linear.o glimmer/kernels/linear.cu
     glimmer/kernels/linear_turbo.cuh glimmer/kernels/linear_narrow.cuh
     glimmer/kernels/linear_prefill.cuh glimmer/kernels/linear.cuh glimmer/weights/layout.hpp)
@@ -177,7 +177,11 @@ if(GLIMMER_HIP)
   if(MODELS)
     set(_glimmer_model_root "${MODELS}")
   else()
-    set(_glimmer_model_root "$ENV{HOME}/models/Muse-Glimmer-1.5-30B-INT4")
+    if(DEFINED ENV{GLIMMER_MODEL_ROOT})
+      set(_glimmer_model_root "$ENV{GLIMMER_MODEL_ROOT}")
+    else()
+      set(_glimmer_model_root "$ENV{HOME}/models/Muse-Glimmer-1.5-30B-INT4")
+    endif()
   endif()
   add_test(NAME block_b_model COMMAND test_block_b_linear_hip ${_glimmer_model_root} --model)
   set_tests_properties(block_b_model PROPERTIES ENVIRONMENT "HIP_VISIBLE_DEVICES=0" SKIP_RETURN_CODE 77 TIMEOUT 1800)
