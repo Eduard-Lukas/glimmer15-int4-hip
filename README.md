@@ -44,9 +44,11 @@ prompt. Measured medians (this port → llama.cpp):
 - Decode code: **101.7 → 106.8 tok/s** (within run spread)
 - Prefill: **964 → 1,041 tok/s**
 
-Our side is commit `602650b`, official packed-INT4 target + DFlash-2, ROCm 10.2
-/ HIP 7.16.0. The llama.cpp side is build 16 (`8f3abef`) with the requantized
-`UD-Q4_K_XL` GGUF plus `Q4_K_M` DFlash draft (`n=7`, `-b 4096 -ub 2048 -fa on`).
+Both engines run speculative decoding with drafters enabled for the decode
+measurements (prefill is not drafted). Our side is commit `602650b`, official
+packed-INT4 target + DFlash-2 drafter, ROCm 10.2 / HIP 7.16.0. The llama.cpp
+side is build 16 (`8f3abef`) with the requantized `UD-Q4_K_XL` GGUF plus a
+`Q4_K_M` DFlash drafter (`n=7`, `-b 4096 -ub 2048 -fa on`).
 Because the requests include low-effort reasoning tokens and llama.cpp uses a
 different weight format, this matched A/B is not directly comparable to the
 raw-panel figures above.
