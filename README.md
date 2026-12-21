@@ -10,10 +10,34 @@ The project includes a standalone C++20 runner, graph-captured decode,
 WMMA-based A8/BF16 kernels, an OpenAI-compatible local chat HTTP frontend,
 and parity/regression tests.
 
-> **Status:** experimental research port. The HIP/gfx1100 single-GPU path is
-> implemented and tested; the multi-GPU and CUDA build branches inherited from
-> the upstream reference are not validated by this port. Model weights are not
-> included in this repository.
+> **Project status:** correctness-focused HIP/gfx1100 reference port. The
+> code is implemented and tested for the single-GPU path; the multi-GPU and CUDA
+> branches inherited from the upstream reference are not validated here. Active
+> performance development is currently paused: for the fastest Muse-Glimmer-1.5
+> INT4 serving on an RX 7900 XTX, including long-context, vision, prompt caching
+> and checkpointing, use [Citri for Muse Glimmer 1.5 on RX 7900 XTX](https://github.com/kazuho/citri-museglimmer15-rx7900xtx).
+> This repository remains useful when you need the original official
+> packed-INT4 safetensors path, the compact HIP/C++ implementation, or a base
+> for further work (for example a gfx906/MI50 port). Model weights are not
+> included here.
+
+### Local Citri comparison
+
+In our local matched check on the same RX 7900 XTX (stock settings, identical
+prompts, greedy low-reasoning requests), Citri was faster in decode and prefill,
+with the gap growing at long context. Short results are medians of 3 runs with
+4,096-token context; the long row is one 58,831-token prompt at 65,536-token
+context. This port used the official packed-INT4 safetensors; Citri used the
+official Meta INT4 GGUF. These measurements compare different engines and are
+not a general benchmark:
+
+| Workload | This port | Citri |
+| --- | ---: | ---: |
+| Decode prose, 256 new tokens | 44.4 tok/s | 81.4 tok/s |
+| Decode code, 256 new tokens | 117.4 tok/s | 175.1 tok/s |
+| Prefill, 1,544-token prompt | 963 tok/s | 1,097 tok/s |
+| Prefill, 58,831-token prompt | 482 tok/s | 1,245 tok/s |
+| Decode, 58,831-token prompt | 66.7 tok/s | 145.2 tok/s |
 
 ## Measured performance
 
