@@ -240,10 +240,18 @@ weights and synthetic inputs instead.
 ## Attribution and license
 
 This repository is a HIP/gfx1100 adaptation of the Glimmer 1.5 sm86 reference
-implementation in the Strata project (`muse-glimmer15-sm86` branch, reference
-commit `3ab42c3`), with additional kernel ports, numerical parity tests,
-performance work, and a standalone runner/frontend. It is
-distributed under the MIT License; see [`LICENSE`](LICENSE). The original
+implementation by **Alesha (`alesha-pro`)** in
+[`alesha-pro/Strata`](https://github.com/alesha-pro/Strata), branch
+**`muse-glimmer15-sm86`**, reference commit
+**`3ab42c3f42caae9b621348fddaffc254471c1150`** (2026-12-19, directory
+`engine/src/glimmer15/`), with additional kernel ports, numerical parity
+tests, performance work, and a standalone runner/frontend. **The idea and
+reference implementation for running Meta's official packed-INT4 weights
+directly came from Alesha's work**; this port began by reviewing that
+implementation to decide what could be adopted for gfx1100. See
+[`PROVENANCE.md`](PROVENANCE.md) for the detailed origin matrix.
+
+It is distributed under the MIT License; see [`LICENSE`](LICENSE). The original
 implementation's copyright and license notices are retained, and third-party
 components (nlohmann/json, MIT) remain in `third_party/`.
 
